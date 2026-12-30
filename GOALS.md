@@ -22,6 +22,6 @@ Target: the required focused negative controls stay rejected, representative val
 
 Outcome: contributors and maintainers can reproduce the offline source checks before integrating changes.
 
-Baseline: local Python standard-library checks pass; no hosted workflow has been demonstrated yet.
+Baseline: local Python standard-library checks pass; the first hosted source workflow passed on 2026-12-30 for commit `509901fa89502d6243d1b48212cdb6d8d3419845` (see EVIDENCE.md).
 
 Target: a standard public hosted source-only workflow runs the same documented checks and reports actual pass/fail. No custom runners, inference, installs, private credentials, build or release automation. Retain a local command path and distinguish hosted execution from local validation.

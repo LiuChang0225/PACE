@@ -196,7 +196,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(["GOALS.md"], [p.name for p in self.project.iterdir()])
         link = self.root / "alias"
         link.symlink_to(self.project, target_is_directory=True)
-        self.run_init(link, result=1)
+        self.assertIn("symlink", self.run_init(link, result=1))
+        self.assertIn("realpath", self.run_init(link, result=1))
         self.run_init(link / "child", result=1)
         self.run_init(self.root / "absent", result=1)
         self.assertFalse((self.root / "absent").exists())

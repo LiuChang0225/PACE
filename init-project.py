@@ -30,6 +30,21 @@ def open_project(path):
     path = Path(path).absolute()
     if ".." in path.parts:
         raise ValueError("project path must not contain '..'")
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError as exc:
+            raise ValueError(f"project path does not exist: {current}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(
+                "project path contains a symlink and will not be followed: "
+                f"{current}. Pass the resolved real directory path "
+                "(on macOS, /tmp and /var are symlinks; use realpath)"
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"project path is not a directory: {current}")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(path.anchor, flags)
     try:
@@ -218,7 +233,7 @@ def main():
     elif not args.principle or not args.goal:
         parser.error("provide --principle and --goal, or use --skills-only")
     if os.name != "posix":
-        print("FAIL: safe directory-relative setup currently requires POSIX/macOS; use the documented manual copy.", file=sys.stderr)
+        print("FAIL: safe directory-relative setup currently requires POSIX/macOS; create PRINCIPLES.md, GOALS.md, and EVIDENCE.md manually and copy the selected skill folders as described in README.md.", file=sys.stderr)
         return 1
     try:
         fd = open_project(args.project)

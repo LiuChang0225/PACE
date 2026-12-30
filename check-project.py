@@ -23,8 +23,10 @@ def content_text(text):
                 fence = None
             continue
         if fence is None:
-            # Explicit stable IDs formatted as inline code still count.
-            lines.append(re.sub(r"`+([^`]+)`+", lambda m: m[1] if ID.fullmatch(m[1]) else "", raw))
+            # Keep principle/goal IDs that appear inside inline code, including
+            # spans that also contain other words (`see P-99`). Drop the rest of
+            # the code text so examples do not become accidental prose.
+            lines.append(re.sub(r"`+([^`]+)`+", lambda m: " ".join(ID.findall(m[1])), raw))
     return "\n".join(lines)
 
 
