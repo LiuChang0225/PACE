@@ -1,0 +1,253 @@
+"""Real Git and small local artifacts, no command execution from records."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CLI = Path(__file__).with_name("control-loop.py")
+sha = lambda data: hashlib.sha256(data).hexdigest()
+
+
+class ControlLoop(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="pace-dev-control-test-")
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.evidence = self.root / "evidence"
+        self.evidence.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "Fixture")
+        for name, data in {
+            "PRINCIPLES.md": "## P-01 Integrity\n",
+            "GOALS.md": "## G-01 Fast safe update\n",
+            "EVIDENCE.md": "P-01 G-01 initial\n",
+            "change.txt": "before\n",
+        }.items():
+            (self.repo / name).write_text(data)
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        base = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("branch", "fixture-base", base)
+        (self.repo / "change.txt").write_text("after\n")
+        self.git("commit", "-qam", "candidate")
+        candidate = self.git("rev-parse", "HEAD").decode().strip()
+        self.record = {
+            "schema": 1, "task": "local:fixture", "author": "author",
+            "principles": ["P-01"], "goals": ["G-01"],
+            "outcome": "safe faster stage", "baseline": "fixture baseline",
+            "target": "fixture acceptance", "guardrails": ["retain data"],
+            "paths": ["change.txt"], "requiredChecks": ["scope-test"],
+            "candidate": {"base": base, "commit": candidate,
+                          "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
+                          "diffSha256": sha(self.git("diff", "--binary", "--no-ext-diff",
+                            "--no-textconv", "--no-renames", base, candidate))},
+            "checks": [{"id": "scope-test", "candidate": candidate, "status": "pass",
+                        "exit": 0, "command": "fixture command (record only)",
+                        "environment": "synthetic", "scope": "fixture only",
+                        "artifact": "test.log", "sha256": sha(b"PASS\n")}],
+            "review": {"reviewer": "reviewer", "candidate": candidate, "verdict": "go",
+                       "scope": "fixture only", "limits": ["not a release"],
+                       "artifact": "review.json", "sha256": sha(b"{}\n")},
+        }
+        (self.evidence / "test.log").write_bytes(b"PASS\n")
+        (self.evidence / "review.json").write_bytes(b"{}\n")
+        plan = {k:v for k,v in self.record.items() if k not in ("candidate","checks","review")}
+        self.record["review"]["planSha256"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args])
+
+    def guard(self, expected=0, reason=None):
+        record = self.root / "record.json"
+        record.write_text(json.dumps(self.record))
+        r = subprocess.run([sys.executable, "-B", str(CLI), "guard", str(self.repo),
+                            str(record), str(self.evidence), "--target-ref", "refs/heads/fixture-base"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+        result = json.loads(r.stdout)
+        if reason:
+            self.assertIn(reason, " ".join(result["errors"]))
+        return result
+
+    def test_exact_candidate_is_structurally_ready(self):
+        self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def test_replaced_candidate_cannot_authorize_replacement_tree(self):
+        original = self.record["candidate"]["commit"]
+        base = self.record["candidate"]["base"]
+        (self.repo / "change.txt").write_text("replacement\n")
+        self.git("commit", "-qam", "replacement")
+        replacement_tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        replacement = self.git("commit-tree", replacement_tree, "-p", base, "-m", "replacement").decode().strip()
+        self.git("replace", original, replacement)
+        self.record["candidate"].update(
+            tree=self.git("rev-parse", original + "^{tree}").decode().strip(),
+            diffSha256=sha(self.git("diff", "--binary", "--no-ext-diff",
+                                   "--no-textconv", "--no-renames", base, original)),
+        )
+        self.assertNotEqual(self.git("--no-replace-objects", "rev-parse", original + "^{tree}").decode().strip(),
+                            self.record["candidate"]["tree"])
+        self.guard(1, "tree")
+
+    def test_grafted_parent_cannot_authorize_unrelated_candidate(self):
+        base = self.record["candidate"]["base"]
+        tree = self.record["candidate"]["tree"]
+        orphan = self.git("commit-tree", tree, "-m", "unrelated").decode().strip()
+        (self.repo / ".git/info/grafts").write_text(orphan + " " + base + "\n")
+        self.record["candidate"].update(commit=orphan,
+            diffSha256=sha(self.git("diff", "--binary", "--no-ext-diff",
+                                   "--no-textconv", "--no-renames", base, orphan)))
+        self.record["checks"][0]["candidate"] = orphan
+        self.record["review"]["candidate"] = orphan
+        self.guard(1, "ancestry")
+
+    def test_shallow_metadata_cannot_hide_available_raw_parent(self):
+        candidate = self.record["candidate"]["commit"]
+        (self.repo / ".git/shallow").write_text(candidate + "\n")
+        self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def test_stale_candidate_tree(self):
+        self.record["candidate"]["tree"] = "0" * 40
+        self.guard(1, "tree")
+
+    def test_review_and_checks_stale_after_candidate_change(self):
+        (self.repo / "change.txt").write_text("newer\n")
+        self.git("commit", "-qam", "newer")
+        new = self.git("rev-parse", "HEAD").decode().strip()
+        self.record["candidate"].update(commit=new,
+            tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
+            diffSha256=sha(self.git("diff", "--binary", "--no-ext-diff", "--no-textconv",
+                                   "--no-renames", self.record["candidate"]["base"], new)))
+        self.guard(1, "candidate")
+
+    def test_target_ref_advanced(self):
+        self.git("branch", "-f", "fixture-base", "HEAD")
+        self.guard(1, "target")
+
+    def test_unapproved_changed_path(self):
+        self.record["paths"] = ["other.txt"]
+        self.guard(1, "scope")
+
+    def test_missing_required_check(self):
+        self.record["checks"] = []
+        self.guard(1, "required")
+
+    def test_review_author_mismatch(self):
+        self.record["review"]["reviewer"] = self.record["author"]
+        self.guard(1, "independent")
+
+    def test_changed_declared_target_invalidates_review(self):
+        self.record["target"] = "changed after review"
+        self.guard(1, "plan")
+
+    def test_review_author_case_alias(self):
+        self.record["review"]["reviewer"] = " AUTHOR "
+        self.guard(1, "independent")
+
+    def test_modified_artefact(self):
+        (self.evidence / "test.log").write_text("modified")
+        self.guard(1, "hash")
+
+    def test_unrecognized_goal(self):
+        self.record["goals"] = ["G-99"]
+        self.guard(1, "goal")
+
+    def test_outside_artifact(self):
+        (self.root / "outside.log").write_text("PASS\n")
+        self.record["checks"][0]["artifact"] = "../outside.log"
+        self.guard(1, "artifact")
+
+    def test_failed_check_cannot_be_ready(self):
+        self.record["checks"][0].update(status="fail", exit=1)
+        self.guard(1, "pass")
+
+    def test_stale_worktree_not_authority(self):
+        (self.repo / "GOALS.md").write_text("## G-99\n")
+        self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def assessment(self, expected=0, reason=None):
+        # Plan and reveal are separate; scores bind exact canonical bytes and
+        # only contain opaque labels. No model runner or hidden auto-scoring.
+        p = self.root / "plan.json"
+        s = self.root / "scores.json"
+        k = self.root / "reveal.json"
+        p.write_text(json.dumps(self.plan))
+        self.scores["planSha256"] = sha(p.read_bytes())
+        s.write_text(json.dumps(self.scores))
+        self.reveal["planSha256"] = sha(p.read_bytes())
+        self.reveal["scoresSha256"] = sha(s.read_bytes())
+        k.write_text(json.dumps(self.reveal))
+        r = subprocess.run([sys.executable, "-B", str(CLI), "assess", str(p), str(s), str(k), str(self.evidence)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, expected, r.stdout+r.stderr)
+        result = json.loads(r.stdout)
+        if reason:
+            self.assertIn(reason, " ".join(result["errors"]))
+        return result
+
+    def make_eval(self):
+        for name, data in {"rubric.txt": b"fixed rubric","real.txt":b"real","typo.txt":b"typo","opaque1.txt":b"a","opaque2.txt":b"b","opaque3.txt":b"c","opaque4.txt":b"d"}.items():
+            (self.evidence/name).write_bytes(data)
+        self.plan = {"schema": 1, "question": "does method improve correctness?",
+            "rubricArtifact": "rubric.txt", "rubricSha256": sha(b"fixed rubric"), "criteria": [
+                {"id": "correct", "direction": "max", "role": "objective"},
+                {"id": "effort", "direction": "min", "role": "guardrail"}],
+            "cases": [{"id": "real", "kind": "authentic", "requestSha256": sha(b"real"), "requestArtifact": "real.txt",
+                       "outputs": [{"id": "opaque1", "sha256": sha(b"a"), "artifact": "opaque1.txt"},
+                                   {"id": "opaque2", "sha256": sha(b"b"), "artifact": "opaque2.txt"}]},
+                      {"id": "trivial", "kind": "trivial", "requestSha256": sha(b"typo"), "requestArtifact": "typo.txt",
+                       "outputs": [{"id": "opaque3", "sha256": sha(b"c"), "artifact": "opaque3.txt"},
+                                   {"id": "opaque4", "sha256": sha(b"d"), "artifact": "opaque4.txt"}]}]}
+        self.scores = {"schema": 1, "rubricSha256": self.plan["rubricSha256"],
+            "blindDeclared": True, "evaluator": "evaluator",
+            "scores": [{"id": f"opaque{i}", "sha256": self.plan["cases"][(i-1)//2]["outputs"][(i-1)%2]["sha256"],
+                        "criteria": {"correct": 1, "effort": 1}} for i in range(1,5)]}
+        self.reveal = {"schema": 1, "mapping": {"opaque1": "control", "opaque2": "method",
+                                                "opaque3": "method", "opaque4": "control"}}
+
+    def test_equal_scores_inconclusive(self):
+        self.make_eval()
+        self.assertEqual(self.assessment()["verdict"], "inconclusive")
+
+    def test_only_matched_observed_improvement(self):
+        self.make_eval()
+        self.scores["scores"][0]["criteria"]["correct"] = 0
+        self.assertEqual(self.assessment()["verdict"], "observed-improvement")
+
+    def test_guardrail_regression_not_improvement(self):
+        self.make_eval()
+        self.scores["scores"][0]["criteria"]["correct"] = 0
+        self.scores["scores"][2]["criteria"]["effort"] = 3
+        self.assertEqual(self.assessment()["verdict"], "reject")
+
+    def test_unmatched_output_is_invalid(self):
+        self.make_eval()
+        self.scores["scores"].pop()
+        self.assessment(1, "matched")
+
+    def test_missing_actual_control(self):
+        self.make_eval()
+        self.reveal["mapping"]["opaque1"] = "method"
+        self.assessment(1, "control")
+
+    def test_changed_blind_output_invalid(self):
+        self.make_eval()
+        (self.evidence/"opaque1.txt").write_text("modified")
+        self.assessment(1, "hash")
+
+    def test_rubric_mismatch(self):
+        self.make_eval()
+        self.scores["rubricSha256"] = "0"*64
+        self.assessment(1, "rubric")
+
+
+if __name__ == "__main__":
+    unittest.main()
