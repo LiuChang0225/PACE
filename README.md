@@ -12,7 +12,7 @@ PACE is a reusable framework for agent-native engineering and cooperation. It is
 
 The three skills follow the portable [Agent Skills specification](https://agentskills.io/specification). Keep the methods in one versioned source and expose exact copies or links through the agent host's skill discovery. For meaningful development, load the relevant skill; routine work stays lightweight.
 
-Requires Python 3.8+ and Git 2.24+. The tools use only the Python standard library. Git 2.24 is needed for `rev-parse --end-of-options`; Python 3.8 is needed for assignment expressions in the checker and guard.
+Requires Python 3.8+ and Git 2.24+. The tools use only the Python standard library. Git 2.24 is needed for `rev-parse --end-of-options`; Python 3.8 is needed for assignment expressions in the checker and guard. Hashing does not require Git 2.32 `GIT_CONFIG_GLOBAL`; the documented diff command pins the output with flags that Git 2.24 already accepts.
 
 ### Install the skills
 
@@ -99,15 +99,103 @@ python3 -B test-control-loop.py
 ```
 
 Use the actual intended, already refreshed target ref. A stale local ref cannot
-establish remote freshness. Record exact `git --no-replace-objects rev-parse <candidate>`,
-`git --no-replace-objects rev-parse <candidate>^{tree}`, approved base commit and SHA-256 of
-`git --no-replace-objects diff --binary --no-ext-diff --no-textconv --no-renames --no-color --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers <base> <candidate>`.
-The guard ignores Git replacement objects, user/system Git config and locale when hashing that diff, and proves ancestry from raw local commit parent headers, not graft/shallow metadata. Missing ancestry or the bounded traversal limit blocks; no lazy fetch is performed.
+establish remote freshness.
+The guard ignores Git replacement objects and proves ancestry from raw local commit parent headers, not graft/shallow metadata. Missing ancestry or the bounded traversal limit blocks; no lazy fetch is performed.
 The declared scope is exact project-relative paths or directory prefixes ending
 in `/`. Required checks must be pass/exit 0 and tied to that candidate, with real
 artifact paths/hashes, environment and scope. A blocked or unavailable check
 remains blocked; never redefine it as a pass. Reviewer identity/GO is a declared
 independent observation, not a cryptographic signature.
+
+### Collect a receipt (recommended)
+
+Supply only the task plan and real check declarations, as JSON in a file or on
+stdin (`-`). For example, save the following as `plan.json` after replacing the
+illustrative values with the actual task and evidence:
+
+```json
+{
+  "schema": 1, "task": "local:example", "author": "author-id",
+  "principles": ["P-01"], "goals": ["G-01"],
+  "outcome": "user result", "baseline": "observed behavior", "target": "acceptance",
+  "guardrails": ["keep data"], "paths": ["path/to/change"],
+  "requiredChecks": ["native-test"],
+  "checks": [{"id":"native-test","status":"pass","exit":0,
+    "command":"actual command (record only)","environment":"actual platform",
+    "scope":"what was tested","artifact":"test.log"}]
+}
+```
+
+After running the checks and refreshing the intended target ref yourself:
+
+```sh
+python3 control-loop.py receipt /path/to/project plan.json /path/to/evidence \
+  --target-ref refs/heads/approved-integration --candidate HEAD --output /path/to/draft.json
+```
+
+Use the commit/ref that was actually tested (HEAD, exact commit, or full branch
+ref). This derives base, candidate, tree, diff hash and artifact hashes; it
+prints the draft's `receiptSha256`. It does not run recorded commands, fetch,
+infer a pass, or supply a reviewer. Record actual failures and leave missing
+checks absent; such drafts cannot pass Guard.
+
+An independent reviewer reads that exact draft and inspects its candidate and
+evidence. The reviewer writes their own `review-declaration.json` inside the
+evidence root, declaring the printed draft hash, their identity, actual verdict,
+scope and limits:
+
+```json
+{
+  "schema": 1, "draftSha256": "<printed draft receiptSha256>",
+  "reviewer": "<actual independent reviewer>",
+  "verdict": "go", "scope": "<qualified scope>", "limits": ["<actual limitation>"]
+}
+```
+
+Use `no-go` instead when appropriate. The reviewer binds the exact draft rather
+than reusing an old declaration. Then collect and check the reviewed receipt:
+
+```sh
+python3 control-loop.py receipt /path/to/project /path/to/draft.json /path/to/evidence \
+  --target-ref refs/heads/approved-integration --review review-declaration.json \
+  --output /path/to/reviewed.json
+python3 control-loop.py guard /path/to/project /path/to/reviewed.json /path/to/evidence \
+  --target-ref refs/heads/approved-integration
+```
+
+Keep the generated draft bytes unchanged. The helper hashes and binds the
+declaration, rechecks draft identity and current local target, and refuses stale
+reviews or changed evidence. Collected reviews carry `draftSha256`; Guard
+re-reads the declaration and matches its verdict, reviewer, scope, limits and
+complete draft identity (including candidate and checks) every time. Removing
+that field cannot turn a collected declaration into a legacy review. Legacy
+artifacts without this field retain their existing checks. A declared GO also
+has to satisfy Guard; a no-go remains blocked. Output must be a new
+file in a direct existing directory (no alias or overwrite). Neither collection
+nor Guard authenticates reviewer identity, proves a remote is current, or grants
+integration/release authority.
+
+### Receipt schema for custom producers
+
+The generated receipt uses the existing Guard schema below. Custom producers
+may supply the same fields directly.
+
+For custom producers, use exact `git --no-replace-objects rev-parse <candidate>`,
+`git --no-replace-objects rev-parse <candidate>^{tree}`, approved base commit and
+SHA-256 of this canonical diff, which pins context, prefixes, color, rename
+detection and algorithm so user Git config cannot change the hash:
+
+```sh
+git --no-replace-objects \
+  -c color.ui=false -c color.diff=false -c core.quotePath=true \
+  -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false \
+  -c diff.context=3 -c diff.algorithm=myers -c diff.renames=false \
+  diff --binary -U3 --no-ext-diff --no-textconv --no-renames --no-color \
+  --no-relative --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers \
+  <base> <candidate>
+```
+
+Receipt collection and Guard use that same command.
 
 Small task receipt shape (schematic strings; replace with actual evidence):
 

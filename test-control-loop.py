@@ -10,16 +10,18 @@ import unittest
 
 CLI = Path(__file__).with_name("control-loop.py")
 sha = lambda data: hashlib.sha256(data).hexdigest()
-DIFF_FLAGS = (
-    "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
-    "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+GIT_CONFIG_FLAGS = (
+    "-c", "color.ui=false", "-c", "color.diff=false", "-c", "core.quotePath=true",
+    "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.relative=false", "-c", "diff.context=3",
+    "-c", "diff.algorithm=myers", "-c", "diff.renames=false",
 )
-GIT_TEST_ENV = {
-    **os.environ,
-    "GIT_CONFIG_GLOBAL": os.devnull,
-    "GIT_CONFIG_NOSYSTEM": "1",
-    "GIT_TERMINAL_PROMPT": "0",
-}
+DIFF_FLAGS = (
+    "--binary", "-U3", "--no-ext-diff", "--no-textconv", "--no-renames",
+    "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+    "--diff-algorithm=myers",
+)
+CANONICAL_DIFF = ("--no-replace-objects", *GIT_CONFIG_FLAGS, "diff", *DIFF_FLAGS)
 
 
 class ControlLoop(unittest.TestCase):
@@ -37,14 +39,14 @@ class ControlLoop(unittest.TestCase):
             "PRINCIPLES.md": "## P-01 Integrity\n",
             "GOALS.md": "## G-01 Fast safe update\n",
             "EVIDENCE.md": "P-01 G-01 initial\n",
-            "change.txt": "before\n",
+            "change.txt": "keep-a\nkeep-b\nbefore\nkeep-c\nkeep-d\n",
         }.items():
             (self.repo / name).write_text(data)
         self.git("add", ".")
         self.git("commit", "-qm", "base")
         base = self.git("rev-parse", "HEAD").decode().strip()
         self.git("branch", "fixture-base", base)
-        (self.repo / "change.txt").write_text("after\n")
+        (self.repo / "change.txt").write_text("keep-a\nkeep-b\nafter\nkeep-c\nkeep-d\n")
         self.git("commit", "-qam", "candidate")
         candidate = self.git("rev-parse", "HEAD").decode().strip()
         self.record = {
@@ -55,7 +57,7 @@ class ControlLoop(unittest.TestCase):
             "paths": ["change.txt"], "requiredChecks": ["scope-test"],
             "candidate": {"base": base, "commit": candidate,
                           "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-                          "diffSha256": sha(self.git("diff", *DIFF_FLAGS, base, candidate))},
+                          "diffSha256": sha(self.git(*CANONICAL_DIFF, base, candidate))},
             "checks": [{"id": "scope-test", "candidate": candidate, "status": "pass",
                         "exit": 0, "command": "fixture command (record only)",
                         "environment": "synthetic", "scope": "fixture only",
@@ -72,8 +74,27 @@ class ControlLoop(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def git_env(self, extra=None):
+        home = self.root / "git-home"
+        home.mkdir(exist_ok=True)
+        (home / ".config").mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")}
+        env.update({
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        })
+        if extra:
+            env.update(extra)
+        return env
+
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.repo), *args], env=GIT_TEST_ENV)
+        return subprocess.check_output(
+            ["git", "-c", "commit.gpgsign=false", "-C", str(self.repo), *args],
+            env=self.git_env(),
+        )
 
     def refresh_plan_hash(self):
         plan = {k: v for k, v in self.record.items() if k not in ("candidate", "checks", "review")}
@@ -87,7 +108,7 @@ class ControlLoop(unittest.TestCase):
         self.record["candidate"].update(
             commit=candidate,
             tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-            diffSha256=sha(self.git("diff", *DIFF_FLAGS, base, candidate)),
+            diffSha256=sha(self.git(*CANONICAL_DIFF, base, candidate)),
         )
         self.record["checks"][0]["candidate"] = candidate
         self.record["review"]["candidate"] = candidate
@@ -119,7 +140,7 @@ class ControlLoop(unittest.TestCase):
         self.git("replace", original, replacement)
         self.record["candidate"].update(
             tree=self.git("rev-parse", original + "^{tree}").decode().strip(),
-            diffSha256=sha(self.git("diff", *DIFF_FLAGS, base, original)),
+            diffSha256=sha(self.git(*CANONICAL_DIFF, base, original)),
         )
         self.assertNotEqual(self.git("--no-replace-objects", "rev-parse", original + "^{tree}").decode().strip(),
                             self.record["candidate"]["tree"])
@@ -131,7 +152,7 @@ class ControlLoop(unittest.TestCase):
         orphan = self.git("commit-tree", tree, "-m", "unrelated").decode().strip()
         (self.repo / ".git/info/grafts").write_text(orphan + " " + base + "\n")
         self.record["candidate"].update(commit=orphan,
-            diffSha256=sha(self.git("diff", *DIFF_FLAGS, base, orphan)))
+            diffSha256=sha(self.git(*CANONICAL_DIFF, base, orphan)))
         self.record["checks"][0]["candidate"] = orphan
         self.record["review"]["candidate"] = orphan
         self.guard(1, "ancestry")
@@ -151,7 +172,7 @@ class ControlLoop(unittest.TestCase):
         new = self.git("rev-parse", "HEAD").decode().strip()
         self.record["candidate"].update(commit=new,
             tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-            diffSha256=sha(self.git("diff", *DIFF_FLAGS, self.record["candidate"]["base"], new)))
+            diffSha256=sha(self.git(*CANONICAL_DIFF, self.record["candidate"]["base"], new)))
         self.guard(1, "candidate")
 
     def test_target_ref_advanced(self):
@@ -217,25 +238,222 @@ class ControlLoop(unittest.TestCase):
         self.recommit("unknown evidence id")
         self.guard(1, "candidate project fact structure invalid")
 
-    def test_diff_hash_ignores_user_and_local_git_config(self):
-        hostile = self.root / "hostile.gitconfig"
-        hostile.write_text(
+    def hostile_git_env(self):
+        hostile_home = self.root / "hostile-home"
+        hostile_home.mkdir()
+        (hostile_home / ".gitconfig").write_text(
             "[color]\n\tui = always\n\tdiff = always\n"
-            "[diff]\n\tmnemonicPrefix = true\n\talgorithm = histogram\n"
+            "[diff]\n\tcontext = 0\n\tnoprefix = true\n\tmnemonicPrefix = true\n"
+            "\trelative = true\n\talgorithm = histogram\n\trenames = true\n"
             "\texternal = /bin/false\n"
+            "[core]\n\tquotePath = false\n"
             "[commit]\n\tgpgsign = true\n"
         )
-        self.git("config", "color.ui", "always")
-        self.git("config", "diff.mnemonicPrefix", "true")
-        self.git("config", "diff.algorithm", "histogram")
-        env = {**os.environ, "GIT_CONFIG_GLOBAL": str(hostile), "GIT_CONFIG_NOSYSTEM": "1"}
-        hashed = sha(subprocess.check_output(
-            ["git", "-C", str(self.repo), "diff", *DIFF_FLAGS,
+        for key, value in (
+            ("color.ui", "always"), ("diff.context", "0"), ("diff.noprefix", "true"),
+            ("diff.mnemonicPrefix", "true"), ("diff.relative", "true"),
+            ("diff.algorithm", "histogram"), ("diff.renames", "true"),
+            ("core.quotePath", "false"),
+        ):
+            self.git("config", key, value)
+        return {
+            **os.environ,
+            "HOME": str(hostile_home),
+            "XDG_CONFIG_HOME": str(hostile_home / ".config"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+    def test_canonical_diff_hash_ignores_diff_context_and_related_config(self):
+        env = self.hostile_git_env()
+        documented = sha(subprocess.check_output(
+            ["git", "-C", str(self.repo), *CANONICAL_DIFF,
              self.record["candidate"]["base"], self.record["candidate"]["commit"]],
             env=env,
         ))
-        self.assertEqual(hashed, self.record["candidate"]["diffSha256"])
+        self.assertEqual(documented, self.record["candidate"]["diffSha256"])
+        unpinned = sha(subprocess.check_output(
+            ["git", "-C", str(self.repo), "diff", "--binary", "--no-ext-diff",
+             "--no-textconv", "--no-renames", self.record["candidate"]["base"],
+             self.record["candidate"]["commit"]],
+            env=env,
+        ))
+        self.assertNotEqual(unpinned, documented)
         self.assertEqual(self.guard(env=env)["state"], "ready-for-integration-review")
+        draft = self.root.resolve() / "hostile-draft.json"
+        status = self.collect(self.plan_declaration(), draft, "--candidate", "HEAD", stdin=True, env=env)
+        self.assertEqual(status["state"], "draft-no-review")
+        self.assertEqual(json.loads(draft.read_bytes())["candidate"]["diffSha256"], documented)
+
+    def collect(self, record, output, *args, expected=0, reason=None, stdin=False, env=None):
+        cmd = [sys.executable, "-B", str(CLI), "receipt", str(self.repo),
+               "-" if stdin else str(record), str(self.evidence), "--target-ref", "refs/heads/fixture-base",
+               "--output", str(output), *args]
+        r = subprocess.run(cmd, input=json.dumps(record) if stdin else None, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+        result = json.loads(r.stdout)
+        if reason:
+            self.assertIn(reason, " ".join(result["errors"]))
+        return result
+
+    def plan_declaration(self):
+        plan = {k: v for k, v in self.record.items() if k not in ("candidate", "review")}
+        plan["checks"] = [{k: v for k, v in row.items() if k not in ("candidate", "sha256")} for row in plan["checks"]]
+        return plan
+
+    def make_draft(self, plan=None):
+        output = self.root.resolve() / "draft.json"
+        status = self.collect(self.plan_declaration() if plan is None else plan, output,
+                              "--candidate", "HEAD", stdin=True)
+        self.assertEqual(status["state"], "draft-no-review")
+        self.assertEqual(status["receiptSha256"], sha(output.read_bytes()))
+        return output
+
+    def reviewer_fixture(self, draft, reviewer="fixture-reviewer", verdict="go"):
+        # Unit fixture declaration, not a real independent product review.
+        path = self.evidence / "fixture-review.json"
+        path.write_text(json.dumps({"schema": 1, "draftSha256": sha(draft.read_bytes()), "reviewer": reviewer,
+                                    "verdict": verdict, "scope": "unit fixture", "limits": ["synthetic only"]}))
+        return path.name
+
+    def test_receipt_draft_and_explicit_review_same_guard(self):
+        draft = self.make_draft()
+        content = json.loads(draft.read_bytes())
+        self.assertEqual(content["candidate"], self.record["candidate"])
+        self.assertEqual(content["checks"], self.record["checks"])
+        self.assertNotIn("review", content)
+        self.record = content
+        self.guard(1, "review")
+        review = self.reviewer_fixture(draft)
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        self.assertEqual(self.record["review"]["sha256"], sha((self.evidence / review).read_bytes()))
+        self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def test_collected_no_go_cannot_be_flipped_in_reviewed_receipt(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft, verdict="no-go")
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        self.guard(1, "verdict")
+        self.record["review"]["verdict"] = "go"
+        self.guard(1, "review declaration metadata mismatch")
+
+    def test_collected_review_cannot_rebind_changed_check_evidence(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft)
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        self.guard()
+        changed = b"different evidence after review\n"
+        (self.evidence / "test.log").write_bytes(changed)
+        self.record["checks"][0].update(command="different command", scope="different scope", sha256=sha(changed))
+        self.guard(1, "review declaration draft hash mismatch")
+
+    def test_collected_review_marker_cannot_be_removed(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft)
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        del self.record["review"]["draftSha256"]
+        self.guard(1, "collected review draft identity missing")
+
+    def test_collected_review_requires_original_generated_draft_bytes(self):
+        draft = self.make_draft()
+        changed = self.root.resolve() / "reformatted-draft.json"
+        changed.write_text(json.dumps(json.loads(draft.read_bytes())))
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(changed, final, "--review", self.reviewer_fixture(changed),
+                     expected=1, reason="exact draft hash")
+        self.assertFalse(final.exists())
+
+    def test_legacy_nonjson_review_still_works(self):
+        artifact = b"legacy review log\n"
+        (self.evidence / "review.json").write_bytes(artifact)
+        self.record["review"]["sha256"] = sha(artifact)
+        self.guard()
+
+    def test_receipt_preserves_failed_or_missing_checks(self):
+        plan = self.plan_declaration()
+        plan["checks"][0].update(status="fail", exit=7)
+        draft = self.make_draft(plan)
+        content = json.loads(draft.read_bytes())
+        self.assertEqual((content["checks"][0]["status"], content["checks"][0]["exit"]), ("fail", 7))
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft), expected=1, reason="not pass")
+        self.assertFalse(final.exists())
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft, verdict="no-go"))
+        self.record = json.loads(final.read_bytes())
+        self.assertEqual(self.record["review"]["verdict"], "no-go")
+        self.guard(1, "not pass")
+        missing = self.root.resolve() / "incomplete.json"
+        plan["checks"] = []
+        self.collect(plan, missing, "--candidate", "HEAD", stdin=True)
+        self.record = json.loads(missing.read_bytes())
+        self.guard(1, "missing required checks")
+
+    def test_receipt_rejects_stale_draft_and_target(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft)
+        changed = self.root.resolve() / "changed.json"
+        content = json.loads(draft.read_bytes())
+        content["target"] = "new goal after review"
+        changed.write_text(json.dumps(content))
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(changed, final, "--review", review, expected=1, reason="exact draft hash")
+        self.assertFalse(final.exists())
+        self.git("branch", "-f", "fixture-base", "HEAD")
+        self.collect(draft, final, "--review", review, expected=1, reason="target ref")
+        self.assertFalse(final.exists())
+
+    def test_receipt_refuses_stale_artifact_or_self_review(self):
+        draft = self.make_draft()
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft, reviewer=" AUTHOR "),
+                     expected=1, reason="independent reviewer")
+        (self.evidence / "test.log").write_text("changed evidence")
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft),
+                     expected=1, reason="artifact hash mismatch")
+        self.assertFalse(final.exists())
+
+    def test_receipt_does_not_run_declared_command_or_overwrite(self):
+        plan = self.plan_declaration()
+        marker = self.root / "never-executed"
+        plan["checks"][0]["command"] = f"touch {marker}"
+        draft = self.make_draft(plan)
+        self.assertFalse(marker.exists())
+        original = draft.read_bytes()
+        self.collect(plan, draft, "--candidate", "HEAD", stdin=True, expected=1)
+        self.assertEqual(draft.read_bytes(), original)
+        alias = self.root.resolve() / "alias.json"
+        alias.symlink_to(draft)
+        self.collect(plan, alias, "--candidate", "HEAD", stdin=True, expected=1)
+        self.assertEqual(draft.read_bytes(), original)
+        directory_alias = self.root.resolve() / "alias-dir"
+        directory_alias.symlink_to(self.evidence.resolve(), target_is_directory=True)
+        self.collect(plan, directory_alias / "unexpected.json", "--candidate", "HEAD", stdin=True,
+                     expected=1, reason="direct existing directory")
+        self.assertFalse((self.evidence / "unexpected.json").exists())
+
+    def test_receipt_file_input_scope_and_explicit_checks(self):
+        plan = self.plan_declaration()
+        input_file = self.root / "plan.json"
+        output = self.root.resolve() / "draft.json"
+        plan["paths"] = ["unrelated.txt"]
+        input_file.write_text(json.dumps(plan))
+        self.collect(input_file, output, "--candidate", "HEAD", expected=1, reason="outside declared scope")
+        plan["paths"] = ["change.txt"]
+        plan["checks"][0]["artifact"] = "../outside.log"
+        input_file.write_text(json.dumps(plan))
+        self.collect(input_file, output, "--candidate", "HEAD", expected=1, reason="invalid scope/artifact path")
+        self.assertFalse(output.exists())
+        plan["checks"][0]["artifact"] = "test.log"
+        input_file.write_text(json.dumps(plan))
+        self.collect(input_file, output, "--candidate", "HEAD")
+        self.assertTrue(output.is_file())
 
     def assessment(self, expected=0, reason=None):
         # Plan and reveal are separate; scores bind exact canonical bytes and
