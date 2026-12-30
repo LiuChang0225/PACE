@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Initialize method fact documents in an explicitly selected project directory."""
+"""Configure PACE skills and optionally initialize facts in a selected project."""
 import argparse
 import os
 from pathlib import Path
@@ -9,6 +9,9 @@ import sys
 
 FACTS = ("PRINCIPLES.md", "GOALS.md", "EVIDENCE.md")
 ENTRY = "AGENTS.md"
+CORE = ("design-principles", "project-goals", "empirical-research")
+COORDINATION = "pace-coordination"
+DIRECTORY_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 
 def single_line(text):
@@ -40,7 +43,7 @@ def open_project(path):
         raise
 
 
-def contents(principles, goals):
+def contents(principles, goals, coordination=True):
     pids = [f"P-{i:02d}" for i in range(1, len(principles) + 1)]
     gids = [f"G-{i:02d}" for i in range(1, len(goals) + 1)]
     principles_md = "# Project principles\n\nInitial owner-supplied proposals; confirm the durable rule before treating it as approved.\n"
@@ -56,11 +59,14 @@ def contents(principles, goals):
                    f"- Applicable principles: {', '.join(pids)}.\n"
                    f"- Applicable goals: {', '.join(gids)}.\n"
                    "- Verdict: inconclusive.\n- Next action: confirm goals/principles and establish a real baseline.\n")
-    entry_md = ("# Project development\n\nFor meaningful development, use the shared user-level Agent Skills "
+    entry_md = ("# Project development\n\nFor meaningful development, use the project-local PACE Core Agent Skills "
                 "`design-principles`, `project-goals`, and `empirical-research`. "
                 "Read [PRINCIPLES.md](PRINCIPLES.md), [GOALS.md](GOALS.md), and [EVIDENCE.md](EVIDENCE.md). "
                 "Update evidence when an outcome materially changes; keep routine edits lightweight. "
                 "Existing permissions and safety boundaries remain in force.\n")
+    if coordination:
+        entry_md += ("\nUse `pace-coordination` only for explicitly requested coordination or work that "
+                     "already requires multiple agents. Routine and single-agent work stays direct.\n")
     return dict(zip((*FACTS, ENTRY), (text.encode("utf-8") for text in (principles_md, goals_md, evidence_md, entry_md))))
 
 
@@ -83,6 +89,87 @@ def existing(fd, name, expected):
         if not stat.S_ISREG(actual.st_mode) or (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
             raise ValueError(f"{name}: changed during inspection; refusing")
         return "same" if stream.read(len(expected) + 1) == expected else "different"
+
+
+def open_child(fd, name, create=False):
+    if create:
+        try:
+            os.mkdir(name, 0o755, dir_fd=fd)
+        except FileExistsError:
+            pass
+    try:
+        return os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+
+
+def skill_files(core_only):
+    source = Path(__file__).resolve().parent / "skills"
+    names = CORE if core_only else (*CORE, COORDINATION)
+    return {name: {leaf: (source / name / leaf).read_bytes()
+                   for leaf in (("SKILL.md", "worker.md") if name == COORDINATION else ("SKILL.md",))}
+            for name in names}
+
+
+def preflight_skills(fd, desired):
+    """Only a wholly absent skill is installable; preserve existing user directories."""
+    agents = open_child(fd, ".agents")
+    if agents is None:
+        return list(desired)
+    try:
+        skills = open_child(agents, "skills")
+        if skills is None:
+            return list(desired)
+        try:
+            pending = []
+            for name, files in desired.items():
+                skill = open_child(skills, name)
+                if skill is None:
+                    pending.append(name)
+                    continue
+                try:
+                    for leaf, data in files.items():
+                        if existing(skill, leaf, data) != "same":
+                            raise ValueError(f"existing skill {name}/{leaf} differs or is missing; "
+                                             "no project files written")
+                finally:
+                    os.close(skill)
+            return pending
+        finally:
+            os.close(skills)
+    finally:
+        os.close(agents)
+
+
+def install_skills(fd, desired, pending):
+    if pending:
+        agents = open_child(fd, ".agents", create=True)
+        try:
+            skills = open_child(agents, "skills", create=True)
+            try:
+                for name in pending:
+                    # Never extend an existing same-name user directory, even
+                    # if another process creates it after preflight.
+                    os.mkdir(name, 0o755, dir_fd=skills)
+                    skill = open_child(skills, name)
+                    try:
+                        for leaf, data in desired[name].items():
+                            f = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                        0o644, dir_fd=skill)
+                            with os.fdopen(f, "wb") as stream:
+                                stream.write(data)
+                    finally:
+                        os.close(skill)
+                    print(f"installed .agents/skills/{name}")
+            finally:
+                os.close(skills)
+        finally:
+            os.close(agents)
+    for name in desired:
+        if name not in pending:
+            print(f"preserved .agents/skills/{name}")
 
 
 def initialize(fd, desired):
@@ -120,16 +207,27 @@ def initialize(fd, desired):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="existing, explicitly selected project directory (no symlinks)")
-    parser.add_argument("--principle", action="append", type=single_line, required=True, help="owner-supplied proposed rule; repeat as needed")
-    parser.add_argument("--goal", action="append", type=single_line, required=True, help="owner-supplied proposed outcome; repeat as needed")
+    parser.add_argument("--principle", action="append", type=single_line, help="owner-supplied proposed rule; repeat as needed")
+    parser.add_argument("--goal", action="append", type=single_line, help="owner-supplied proposed outcome; repeat as needed")
+    parser.add_argument("--core-only", action="store_true", help="install only the three Core skills")
+    parser.add_argument("--skills-only", action="store_true", help="install skills without reading or modifying project facts or AGENTS.md")
     args = parser.parse_args()
+    if args.skills_only:
+        if args.principle or args.goal:
+            parser.error("--skills-only does not accept proposed principles or goals")
+    elif not args.principle or not args.goal:
+        parser.error("provide --principle and --goal, or use --skills-only")
     if os.name != "posix":
-        print("FAIL: safe directory-relative initializer currently requires POSIX/macOS; use the documented templates manually.", file=sys.stderr)
+        print("FAIL: safe directory-relative setup currently requires POSIX/macOS; use the documented manual copy.", file=sys.stderr)
         return 1
     try:
         fd = open_project(args.project)
         try:
-            initialize(fd, contents(args.principle, args.goal))
+            selected = skill_files(args.core_only)
+            pending = preflight_skills(fd, selected)
+            if not args.skills_only:
+                initialize(fd, contents(args.principle, args.goal, not args.core_only))
+            install_skills(fd, selected, pending)
         finally:
             os.close(fd)
     except (OSError, ValueError) as exc:
