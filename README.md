@@ -4,6 +4,64 @@
 
 PACE is a reusable framework for agent-native engineering and cooperation. It is an open-source development toolkit, not a product runtime, project task tracker, or release authority.
 
+![PACE architecture: Core judgment skills, optional Coordination, project facts kept in the owning repository, and optional offline controls.](docs/pace-architecture.svg)
+
+## Quick Start (One-Command Setup)
+
+POSIX/macOS and Python 3.8+. The target project directory must already exist. Replace the principle, goal, and paths with your own. On macOS, `/tmp` and `/var` are symlinks, so pass a resolved path such as `$(realpath /tmp/my-project)`.
+
+**New project, Core + Coordination.** Clone PACE, then initialize facts, `AGENTS.md`, and the four project-local skills under `.agents/skills/`:
+
+```sh
+git clone https://github.com/LiuChang0225/PACE.git
+python3 PACE/init-project.py /path/to/existing/project \
+  --principle "Preserve original documents" \
+  --goal "Review reliable extracted content"
+python3 PACE/check-project.py /path/to/existing/project
+```
+
+**Core skills only:**
+
+```sh
+python3 PACE/init-project.py /path/to/existing/project \
+  --principle "Preserve original documents" \
+  --goal "Review reliable extracted content" \
+  --core-only
+python3 PACE/check-project.py /path/to/existing/project
+```
+
+**Existing project, skills only** (facts and `AGENTS.md` stay unchanged):
+
+```sh
+python3 PACE/init-project.py /path/to/existing/project --skills-only
+python3 PACE/init-project.py /path/to/existing/project --skills-only --core-only
+```
+
+**One-prompt Agent setup.** Paste into Cursor, Claude Code, Codex, or another Agent Skills host:
+
+```
+Set up PACE in the selected existing project directory.
+
+Clone https://github.com/LiuChang0225/PACE.git if a local PACE checkout is not already available. Read that checkout; do not change it.
+
+Use POSIX/macOS setup. If the project path contains symlink components, including macOS /tmp or /var, pass the realpath.
+
+If PRINCIPLES.md, GOALS.md, and EVIDENCE.md are not yet present, run:
+python3 <PACE>/init-project.py <project> --principle "<owner-supplied principle>" --goal "<owner-supplied goal>"
+Repeat --principle and --goal as needed. Add --core-only only when Core skills only were requested.
+
+If the project already has its facts and agent instructions, run:
+python3 <PACE>/init-project.py <project> --skills-only
+Add --core-only only when Core skills only were requested.
+
+Then run:
+python3 <PACE>/check-project.py <project>
+
+Setup is offline and idempotent. Do not overwrite existing files. If init-project.py reports a conflict, a missing official file, or a different existing skill, stop and report it. Do not merge, publish, or start team execution. Proposed facts remain unverified until the owner confirms them.
+```
+
+Setup never silently overwrites. Same-version files are preserved; a missing or different official skill file is a conflict, not an upgrade. Existing `AGENTS.md` and project facts are left unchanged. Windows and custom discovery directories use the manual copy steps in Installation below.
+
 ## Design
 
 PACE separates portable method from project facts. Judgment skills and stateless offline tools live in this repository. Each owning project keeps its own `PRINCIPLES.md`, `GOALS.md`, and `EVIDENCE.md`, with stable `P-xx` / `G-xx` IDs, owner-approved goals and constraints, and verifiable evidence.
