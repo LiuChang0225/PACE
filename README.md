@@ -153,8 +153,9 @@ declaration, rechecks draft identity and current local target, and refuses stale
 reviews or changed evidence. Collected reviews carry `draftSha256`; Guard
 re-reads the declaration and matches its verdict, reviewer, scope, limits and
 complete draft identity (including candidate and checks) every time. Removing
-that field cannot turn a collected declaration into a legacy review. Legacy
-artifacts without this field retain their existing checks. A declared GO also
+that field cannot turn a collected declaration into a legacy review. All
+new-format candidates require this exact draft-bound declaration; an older
+manual review cannot authorize a recomputed candidate. A declared GO also
 has to satisfy Guard; a no-go remains blocked. Output must be a new
 file in a direct existing directory (no alias or overwrite). Neither collection
 nor Guard authenticates reviewer identity, proves a remote is current, or grants
@@ -162,8 +163,13 @@ integration/release authority.
 
 ### Receipt schema for custom producers
 
-The generated receipt uses the existing Guard schema below. Custom producers
-may supply the same fields directly.
+Prefer the collector. A custom producer may construct the identical canonical
+draft (the receipt without its `review` field); serialize it as UTF-8 JSON
+with sorted keys, two-space indentation, unescaped Unicode and a trailing
+newline, with non-finite numbers forbidden. The independent reviewer must
+attest the SHA-256 of those exact draft bytes in the declaration described
+above. Guard rechecks both the draft and the declaration; no manual or
+legacy review fallback exists for a new-format candidate.
 
 For custom producers, bind the exact base commit, candidate commit and candidate
 tree from Git. The shared collector computes the versioned object delta; prefer
@@ -203,16 +209,17 @@ Small task receipt shape (schematic strings; replace with actual evidence):
     "scope":"what was tested","artifact":"test.log","sha256":"<64hex>"}],
   "review": {"reviewer":"different-reviewer-id","candidate":"<40hex>","verdict":"go",
     "scope":"qualified scope","limits":["not all platforms"],"planSha256":"<64hex>",
-    "artifact":"review.json","sha256":"<64hex>"}
+    "draftSha256":"<64hex>","artifact":"review.json","sha256":"<64hex>"}
 }
 ```
 
-Use an explicit canonical GitHub issue URL for actual ticketed work. The reviewer
-pins the plan independently of later candidate/test updates: SHA-256 of UTF-8
-canonical JSON of every top-level field **except** `candidate`, `checks`, and
-`review` (`json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
-in Python). Capture review after the actual candidate/checks; any changed plan
-requires new review. The guard checks IDs from the approved base's three root
+Use an explicit canonical GitHub issue URL for actual ticketed work. The separate
+`planSha256` is SHA-256 of UTF-8 canonical JSON of every top-level field
+**except** `candidate`, `checks`, and `review`
+(`json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
+in Python). It is not an independent review substitute. The complete
+`draftSha256` binds the plan, exact candidate and all check evidence together.
+Any change requires a fresh independent declaration. The guard checks IDs from the approved base's three root
 fact files, not a modified working tree; fact entries must be regular Git blobs. If the candidate commit changes
 `PRINCIPLES.md`, `GOALS.md`, or `EVIDENCE.md`, those candidate versions must
 still pass the same structural checker. Projects with different fact locations

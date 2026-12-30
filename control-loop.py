@@ -295,17 +295,9 @@ _REVIEW_FIELDS = {"schema", "draftSha256", "reviewer", "verdict", "scope", "limi
 def verify_review_declaration(root, record):
     review = record["review"]
     raw = verify_artifact(root, review, capture=True)
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, UnicodeError, RecursionError):
-        parsed = None
-    # Legacy review artifacts need not be JSON; a declaration carrying the
-    # explicit collector identity may never silently downgrade to legacy.
-    marked = "draftSha256" in review
-    declared = isinstance(parsed, dict) and "draftSha256" in parsed
-    if not marked and not declared:
-        return
-    require(marked, "collected review draft identity missing")
+    # Every new-format reviewed candidate must bind the complete draft,
+    # including exact objects and check evidence. No legacy manual fallback.
+    require("draftSha256" in review, "collected review draft identity missing; obtain a fresh bound review")
     declaration, _ = read_record(raw)
     require(set(declaration) == _REVIEW_FIELDS, "invalid collected review declaration")
     require(all(review.get(k) == declaration[k] for k in ("reviewer", "verdict", "scope", "limits")),

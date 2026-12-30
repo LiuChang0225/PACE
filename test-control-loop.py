@@ -55,9 +55,7 @@ class ControlLoop(unittest.TestCase):
                        "artifact": "review.json", "sha256": sha(b"{}\n")},
         }
         (self.evidence / "test.log").write_bytes(b"PASS\n")
-        (self.evidence / "review.json").write_bytes(b"{}\n")
-        plan = {k:v for k,v in self.record.items() if k not in ("candidate","checks","review")}
-        self.record["review"]["planSha256"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+        self.bind_review_fixture()
 
     def tearDown(self):
         self.temp.cleanup()
@@ -98,9 +96,20 @@ class ControlLoop(unittest.TestCase):
                 payload += b"\0".join((path, a.get(path, b""), b.get(path, b""), b""))
         return sha(payload)
 
-    def refresh_plan_hash(self):
+    def bind_review_fixture(self):
+        # A synthetic independent declaration for positive structural fixtures;
+        # mutation tests retain old declaration bytes when checking stale review.
         plan = {k: v for k, v in self.record.items() if k not in ("candidate", "checks", "review")}
-        self.record["review"]["planSha256"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+        review = self.record["review"]
+        review["planSha256"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+        draft = {k: v for k, v in self.record.items() if k != "review"}
+        raw = (json.dumps(draft, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode()
+        review["draftSha256"] = sha(raw)
+        declared = {"schema": 1, "draftSha256": review["draftSha256"],
+                    **{k: review[k] for k in ("reviewer", "verdict", "scope", "limits")}}
+        artifact = json.dumps(declared).encode()
+        (self.evidence / review["artifact"]).write_bytes(artifact)
+        review["sha256"] = sha(artifact)
 
     def recommit(self, message="updated"):
         self.git("add", "-A")
@@ -117,7 +126,7 @@ class ControlLoop(unittest.TestCase):
         )
         self.record["checks"][0]["candidate"] = candidate
         self.record["review"]["candidate"] = candidate
-        self.refresh_plan_hash()
+        self.bind_review_fixture()
         return candidate
 
     def guard(self, expected=0, reason=None, env=None):
@@ -198,7 +207,7 @@ class ControlLoop(unittest.TestCase):
 
     def test_changed_declared_target_invalidates_review(self):
         self.record["target"] = "changed after review"
-        self.guard(1, "plan")
+        self.guard(1, "review declaration draft hash mismatch")
 
     def test_review_author_case_alias(self):
         self.record["review"]["reviewer"] = " AUTHOR "
@@ -294,7 +303,7 @@ class ControlLoop(unittest.TestCase):
         self.assertEqual(expected, self.delta(base, self.record["candidate"]["commit"]))
         self.guard(1, "scope")
         self.record["paths"].append("excluded-link")
-        self.refresh_plan_hash()
+        self.bind_review_fixture()
         self.assertEqual(set(self.guard()["paths"]), {"change.txt", "excluded-link"})
 
     def test_nested_file_does_not_expand_parent_scope(self):
@@ -302,7 +311,7 @@ class ControlLoop(unittest.TestCase):
         (self.repo / "folder/inside.txt").write_text("new")
         self.recommit()
         self.record["paths"].append("folder/inside.txt")
-        self.refresh_plan_hash()
+        self.bind_review_fixture()
         self.assertEqual(set(self.guard()["paths"]), {"change.txt", "folder/inside.txt"})
 
     def test_explicit_empty_tree_is_in_scope(self):
@@ -316,7 +325,7 @@ class ControlLoop(unittest.TestCase):
         self.refresh_candidate()
         self.guard(1, "scope")
         self.record["paths"].append("empty-folder")
-        self.refresh_plan_hash()
+        self.bind_review_fixture()
         self.assertEqual(set(self.guard()["paths"]), {"change.txt", "empty-folder"})
 
     def test_ambient_repository_selector_rejected(self):
@@ -332,7 +341,7 @@ class ControlLoop(unittest.TestCase):
         (self.repo / "EVIDENCE.md").symlink_to("P-01 G-01")
         self.recommit()
         self.record["paths"].append("EVIDENCE.md")
-        self.refresh_plan_hash()
+        self.bind_review_fixture()
         self.guard(1, "regular Git blob")
 
     def test_legacy_delta_receipt_requires_fresh_review(self):
@@ -427,11 +436,40 @@ class ControlLoop(unittest.TestCase):
                      expected=1, reason="exact draft hash")
         self.assertFalse(final.exists())
 
-    def test_legacy_nonjson_review_still_works(self):
+    def test_legacy_nonjson_review_is_rejected(self):
         artifact = b"legacy review log\n"
         (self.evidence / "review.json").write_bytes(artifact)
         self.record["review"]["sha256"] = sha(artifact)
-        self.guard()
+        self.record["review"].pop("draftSha256")
+        self.guard(1, "fresh bound review")
+
+    def test_legacy_manual_review_cannot_replay_new_delta_for_unreviewed_gitlink(self):
+        # A formerly accepted manual review is reused by only recomputing
+        # candidate fields and check/review candidate markers. It had not
+        # actually reviewed the newly included gitlink.
+        base = self.record["candidate"]["base"]
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{base},excluded-link")
+        self.git("commit", "-qm", "gitlink")
+        self.record["paths"].append("excluded-link")
+        self.refresh_candidate()
+        artifact = b"reviewed change.txt only\n"
+        (self.evidence / "review.json").write_bytes(artifact)
+        self.record["review"]["sha256"] = sha(artifact)
+        self.record["review"].pop("draftSha256")
+        self.guard(1, "fresh bound review")
+
+    def test_bound_review_cannot_replay_recomputed_candidate(self):
+        original_review = self.record["review"].copy()
+        original_artifact = (self.evidence / "review.json").read_bytes()
+        self.record["paths"].append("excluded-link")
+        base = self.record["candidate"]["base"]
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{base},excluded-link")
+        self.git("commit", "-qm", "unreviewed gitlink")
+        new = self.refresh_candidate()
+        self.record["review"] = original_review
+        self.record["review"]["candidate"] = new
+        (self.evidence / "review.json").write_bytes(original_artifact)
+        self.guard(1, "review declaration draft hash mismatch")
 
     def test_receipt_preserves_failed_or_missing_checks(self):
         plan = self.plan_declaration()
