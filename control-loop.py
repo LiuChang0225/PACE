@@ -60,11 +60,30 @@ def read_json(path):
     return value, digest(raw)
 
 
+# Isolate Git from user/system config and locale so recorded diff hashes stay
+# stable. Repository-local config can still apply; diff invocations therefore
+# also pass explicit format flags.
+GIT_ENV = {
+    **{k: v for k, v in os.environ.items() if k not in ("GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS")},
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "LC_ALL": "C",
+    "LANG": "C",
+}
+DIFF_FLAGS = (
+    "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+    "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+)
+FACT_FILES = (("principles", "PRINCIPLES.md"), ("goals", "GOALS.md"), ("evidence", "EVIDENCE.md"))
+
+
 def git(repo, *args):
     # Only fixed commands and explicitly checked arguments; no shell, hooks,
     # record-supplied execution, external diff or textconv.
     result = subprocess.run(["git", "--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args],
-                            capture_output=True, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"})
+                            capture_output=True, env=GIT_ENV)
     require(result.returncode == 0, "git observation failed: " + args[0])
     return result.stdout
 
@@ -117,20 +136,45 @@ def verify_artifact(root, row):
     require(h.hexdigest() == row["sha256"], "artifact hash mismatch: " + member)
 
 
+def load_facts(repo, rev, label):
+    # Read exact Git objects, not dirty worktree bytes.
+    checker = runpy.run_path(str(Path(__file__).with_name("check-project.py")))
+    temp = tempfile.TemporaryDirectory(prefix="pace-control-facts-")
+    paths = {}
+    try:
+        for kind, name in FACT_FILES:
+            try:
+                data = git(repo, "show", rev + ":" + name)
+            except Invalid:
+                raise Invalid(label + " project fact missing: " + name)
+            path = Path(temp.name) / name
+            path.write_bytes(data)
+            paths[kind] = path
+        require(not checker["check"](paths), label + " project fact structure invalid")
+        return temp, paths, checker
+    except Exception:
+        temp.cleanup()
+        raise
+
+
 def canonical_ids(repo, base):
     # Use existing project's checker parser and the exact base commit, not
     # dirty worktree bytes or a candidate's altered policy.
-    checker = runpy.run_path(str(Path(__file__).with_name("check-project.py")))
-    with tempfile.TemporaryDirectory(prefix="pace-control-facts-") as temp:
-        paths = {}
-        for kind, name in (("principles", "PRINCIPLES.md"), ("goals", "GOALS.md"), ("evidence", "EVIDENCE.md")):
-            path = Path(temp) / name
-            path.write_bytes(git(repo, "show", base + ":" + name))
-            paths[kind] = path
-        require(not checker["check"](paths), "base project fact structure invalid")
+    temp, paths, checker = load_facts(repo, base, "base")
+    try:
         return {kind: {m[1] for line in checker["content"](paths[kind]).splitlines()
                        if (m := checker["DECL"].match(line)) and m[1].startswith(prefix)}
                 for kind, prefix in (("principles", "P-"), ("goals", "G-"))}
+    finally:
+        temp.cleanup()
+
+
+def validate_candidate_facts(repo, commit, changes):
+    # Task IDs stay bound to the approved base. If the candidate edits fact
+    # files, those candidate versions must still pass the same structural rules.
+    if {name for _, name in FACT_FILES}.intersection(changes):
+        temp, _, _ = load_facts(repo, commit, "candidate")
+        temp.cleanup()
 
 
 def guard(repo, record, evidence_root, target_ref):
@@ -154,15 +198,15 @@ def guard(repo, record, evidence_root, target_ref):
                 "candidate/base is not exact commit")
     require(git(repo, "rev-parse", commit + "^{tree}").decode().strip() == tree, "candidate tree mismatch")
     raw_ancestor(repo, base, commit)
-    diff_flags = ("--no-ext-diff", "--no-textconv", "--no-renames")
-    actual_diff = digest(git(repo, "diff", "--binary", *diff_flags, base, commit))
+    actual_diff = digest(git(repo, "diff", "--binary", *DIFF_FLAGS, base, commit))
     require(candidate.get("diffSha256") == actual_diff, "candidate diff hash mismatch")
-    changes = [v.decode("utf-8", "strict") for v in git(repo, "diff", "--name-only", "-z", *diff_flags, base, commit).split(b"\0") if v]
+    changes = [v.decode("utf-8", "strict") for v in git(repo, "diff", "--name-only", "-z", *DIFF_FLAGS, base, commit).split(b"\0") if v]
     require(changes and all(any(p == name or p.endswith("/") and name.startswith(p) for p in allowed) for name in changes),
             "changed paths outside declared scope")
     declared = canonical_ids(repo, base)
     for kind in ("principles", "goals"):
         require(set(unique_text(record.get(kind), "missing " + kind)) <= declared[kind], "unknown " + kind + " in reviewed base")
+    validate_candidate_facts(repo, commit, changes)
     root = Path(evidence_root).resolve(strict=True)
     require(root.is_dir(), "invalid evidence root")
     seen = set()

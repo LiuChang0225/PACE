@@ -10,6 +10,16 @@ import unittest
 
 CLI = Path(__file__).with_name("control-loop.py")
 sha = lambda data: hashlib.sha256(data).hexdigest()
+DIFF_FLAGS = (
+    "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+    "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+)
+GIT_TEST_ENV = {
+    **os.environ,
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+}
 
 
 class ControlLoop(unittest.TestCase):
@@ -45,8 +55,7 @@ class ControlLoop(unittest.TestCase):
             "paths": ["change.txt"], "requiredChecks": ["scope-test"],
             "candidate": {"base": base, "commit": candidate,
                           "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-                          "diffSha256": sha(self.git("diff", "--binary", "--no-ext-diff",
-                            "--no-textconv", "--no-renames", base, candidate))},
+                          "diffSha256": sha(self.git("diff", *DIFF_FLAGS, base, candidate))},
             "checks": [{"id": "scope-test", "candidate": candidate, "status": "pass",
                         "exit": 0, "command": "fixture command (record only)",
                         "environment": "synthetic", "scope": "fixture only",
@@ -64,13 +73,33 @@ class ControlLoop(unittest.TestCase):
         self.temp.cleanup()
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.repo), *args])
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], env=GIT_TEST_ENV)
 
-    def guard(self, expected=0, reason=None):
+    def refresh_plan_hash(self):
+        plan = {k: v for k, v in self.record.items() if k not in ("candidate", "checks", "review")}
+        self.record["review"]["planSha256"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+
+    def recommit(self, message="updated"):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+        base = self.record["candidate"]["base"]
+        candidate = self.git("rev-parse", "HEAD").decode().strip()
+        self.record["candidate"].update(
+            commit=candidate,
+            tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
+            diffSha256=sha(self.git("diff", *DIFF_FLAGS, base, candidate)),
+        )
+        self.record["checks"][0]["candidate"] = candidate
+        self.record["review"]["candidate"] = candidate
+        self.refresh_plan_hash()
+        return candidate
+
+    def guard(self, expected=0, reason=None, env=None):
         record = self.root / "record.json"
         record.write_text(json.dumps(self.record))
         r = subprocess.run([sys.executable, "-B", str(CLI), "guard", str(self.repo),
-                            str(record), str(self.evidence), "--target-ref", "refs/heads/fixture-base"], capture_output=True, text=True)
+                            str(record), str(self.evidence), "--target-ref", "refs/heads/fixture-base"],
+                           capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
         result = json.loads(r.stdout)
         if reason:
@@ -90,8 +119,7 @@ class ControlLoop(unittest.TestCase):
         self.git("replace", original, replacement)
         self.record["candidate"].update(
             tree=self.git("rev-parse", original + "^{tree}").decode().strip(),
-            diffSha256=sha(self.git("diff", "--binary", "--no-ext-diff",
-                                   "--no-textconv", "--no-renames", base, original)),
+            diffSha256=sha(self.git("diff", *DIFF_FLAGS, base, original)),
         )
         self.assertNotEqual(self.git("--no-replace-objects", "rev-parse", original + "^{tree}").decode().strip(),
                             self.record["candidate"]["tree"])
@@ -103,8 +131,7 @@ class ControlLoop(unittest.TestCase):
         orphan = self.git("commit-tree", tree, "-m", "unrelated").decode().strip()
         (self.repo / ".git/info/grafts").write_text(orphan + " " + base + "\n")
         self.record["candidate"].update(commit=orphan,
-            diffSha256=sha(self.git("diff", "--binary", "--no-ext-diff",
-                                   "--no-textconv", "--no-renames", base, orphan)))
+            diffSha256=sha(self.git("diff", *DIFF_FLAGS, base, orphan)))
         self.record["checks"][0]["candidate"] = orphan
         self.record["review"]["candidate"] = orphan
         self.guard(1, "ancestry")
@@ -124,8 +151,7 @@ class ControlLoop(unittest.TestCase):
         new = self.git("rev-parse", "HEAD").decode().strip()
         self.record["candidate"].update(commit=new,
             tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-            diffSha256=sha(self.git("diff", "--binary", "--no-ext-diff", "--no-textconv",
-                                   "--no-renames", self.record["candidate"]["base"], new)))
+            diffSha256=sha(self.git("diff", *DIFF_FLAGS, self.record["candidate"]["base"], new)))
         self.guard(1, "candidate")
 
     def test_target_ref_advanced(self):
@@ -172,6 +198,44 @@ class ControlLoop(unittest.TestCase):
     def test_stale_worktree_not_authority(self):
         (self.repo / "GOALS.md").write_text("## G-99\n")
         self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def test_valid_candidate_fact_edit_is_structurally_ready(self):
+        (self.repo / "GOALS.md").write_text("## G-01 Fast safe update\nKeep the measured path honest.\n")
+        self.record["paths"] = ["change.txt", "GOALS.md"]
+        self.recommit("valid goals edit")
+        self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def test_candidate_fact_edit_deleting_goals_is_blocked(self):
+        (self.repo / "GOALS.md").write_text("# Goals removed\n")
+        self.record["paths"] = ["change.txt", "GOALS.md"]
+        self.recommit("broken goals")
+        self.guard(1, "candidate project fact structure invalid")
+
+    def test_candidate_fact_edit_unknown_id_is_blocked(self):
+        (self.repo / "EVIDENCE.md").write_text("P-01 G-01 initial\nSee P-99.\n")
+        self.record["paths"] = ["change.txt", "EVIDENCE.md"]
+        self.recommit("unknown evidence id")
+        self.guard(1, "candidate project fact structure invalid")
+
+    def test_diff_hash_ignores_user_and_local_git_config(self):
+        hostile = self.root / "hostile.gitconfig"
+        hostile.write_text(
+            "[color]\n\tui = always\n\tdiff = always\n"
+            "[diff]\n\tmnemonicPrefix = true\n\talgorithm = histogram\n"
+            "\texternal = /bin/false\n"
+            "[commit]\n\tgpgsign = true\n"
+        )
+        self.git("config", "color.ui", "always")
+        self.git("config", "diff.mnemonicPrefix", "true")
+        self.git("config", "diff.algorithm", "histogram")
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": str(hostile), "GIT_CONFIG_NOSYSTEM": "1"}
+        hashed = sha(subprocess.check_output(
+            ["git", "-C", str(self.repo), "diff", *DIFF_FLAGS,
+             self.record["candidate"]["base"], self.record["candidate"]["commit"]],
+            env=env,
+        ))
+        self.assertEqual(hashed, self.record["candidate"]["diffSha256"])
+        self.assertEqual(self.guard(env=env)["state"], "ready-for-integration-review")
 
     def assessment(self, expected=0, reason=None):
         # Plan and reveal are separate; scores bind exact canonical bytes and

@@ -12,6 +12,40 @@ PACE is a reusable framework for agent-native engineering and cooperation. It is
 
 The three skills follow the portable [Agent Skills specification](https://agentskills.io/specification). Keep the methods in one versioned source and expose exact copies or links through the agent host's skill discovery. For meaningful development, load the relevant skill; routine work stays lightweight.
 
+Requires Python 3.8+ and Git 2.24+. The tools use only the Python standard library. Git 2.24 is needed for `rev-parse --end-of-options`; Python 3.8 is needed for assignment expressions in the checker and guard.
+
+### Install the skills
+
+Copy or symlink each skill directory (the folder that contains `SKILL.md`) into the host's discovery path. From a PACE checkout:
+
+```sh
+# Cursor, this project
+mkdir -p .cursor/skills
+cp -R /path/to/PACE/skills/design-principles .cursor/skills/
+cp -R /path/to/PACE/skills/project-goals .cursor/skills/
+cp -R /path/to/PACE/skills/empirical-research .cursor/skills/
+
+# Cursor, current user
+mkdir -p ~/.cursor/skills
+cp -R /path/to/PACE/skills/design-principles ~/.cursor/skills/
+cp -R /path/to/PACE/skills/project-goals ~/.cursor/skills/
+cp -R /path/to/PACE/skills/empirical-research ~/.cursor/skills/
+
+# Claude Code, this project
+mkdir -p .claude/skills
+cp -R /path/to/PACE/skills/design-principles .claude/skills/
+cp -R /path/to/PACE/skills/project-goals .claude/skills/
+cp -R /path/to/PACE/skills/empirical-research .claude/skills/
+
+# Claude Code, current user
+mkdir -p ~/.claude/skills
+cp -R /path/to/PACE/skills/design-principles ~/.claude/skills/
+cp -R /path/to/PACE/skills/project-goals ~/.claude/skills/
+cp -R /path/to/PACE/skills/empirical-research ~/.claude/skills/
+```
+
+To keep a live link to the checkout instead of a copy, replace `cp -R` with `ln -s`. Cursor also discovers `.agents/skills/` and `~/.agents/skills/`.
+
 ## Use in a project
 
 Maintain project-specific facts in `PRINCIPLES.md`, `GOALS.md`, and `EVIDENCE.md`, with stable P/G IDs, owner-approved goals and constraints, and verifiable evidence. Link these files from the project's existing agent instructions. Keep project facts in their respective repositories; do not publish confidential material.
@@ -35,7 +69,9 @@ python3 init-project.py /path/to/existing/project \
 python3 check-project.py /path/to/existing/project
 ```
 
-The initializer creates missing canonical fact templates and a short absent agent entry. It never overwrites existing files, creates a Git repository, installs skills or contacts a network. Existing agent instructions are preserved; add links manually if necessary. Proposed targets, baselines, guardrails and evidence remain unverified until confirmed. Safe directory initialization currently supports POSIX/macOS; on other platforms create the fact files manually.
+The initializer creates missing canonical fact templates and a short absent agent entry. It never overwrites existing files, creates a Git repository, installs skills or contacts a network. Existing agent instructions are preserved; add links manually if necessary. Proposed targets, baselines, guardrails and evidence remain unverified until confirmed. Safe directory initialization currently supports POSIX/macOS; on other platforms create `PRINCIPLES.md`, `GOALS.md`, and `EVIDENCE.md` manually using the same ID and evidence format as this repository.
+
+Pass a real directory path with no symlink components. The initializer refuses to follow links. On macOS, `/tmp` and `/var` are symlinks, so pass the resolved path, for example `$(realpath /tmp/my-project)`. If some fact files already exist with different content, initialization refuses and writes nothing; add any remaining files manually.
 
 ### Verify tool behavior
 
@@ -44,6 +80,7 @@ The local standard-library test suites use temporary synthetic inputs only:
 ```sh
 python3 -B test-init-project.py
 python3 -B test-control-loop.py
+python3 -B test-check-project.py
 ```
 
 ## Local development control loop (optional, offline)
@@ -64,8 +101,8 @@ python3 -B test-control-loop.py
 Use the actual intended, already refreshed target ref. A stale local ref cannot
 establish remote freshness. Record exact `git --no-replace-objects rev-parse <candidate>`,
 `git --no-replace-objects rev-parse <candidate>^{tree}`, approved base commit and SHA-256 of
-`git --no-replace-objects diff --binary --no-ext-diff --no-textconv --no-renames <base> <candidate>`.
-The guard ignores Git replacement objects and proves ancestry from raw local commit parent headers, not graft/shallow metadata. Missing ancestry or the bounded traversal limit blocks; no lazy fetch is performed.
+`git --no-replace-objects diff --binary --no-ext-diff --no-textconv --no-renames --no-color --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers <base> <candidate>`.
+The guard ignores Git replacement objects, user/system Git config and locale when hashing that diff, and proves ancestry from raw local commit parent headers, not graft/shallow metadata. Missing ancestry or the bounded traversal limit blocks; no lazy fetch is performed.
 The declared scope is exact project-relative paths or directory prefixes ending
 in `/`. Required checks must be pass/exit 0 and tied to that candidate, with real
 artifact paths/hashes, environment and scope. A blocked or unavailable check
@@ -97,7 +134,9 @@ canonical JSON of every top-level field **except** `candidate`, `checks`, and
 `review` (`json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
 in Python). Capture review after the actual candidate/checks; any changed plan
 requires new review. The guard checks IDs from the approved base's three root
-fact files, not a modified working tree. Projects with different fact locations
+fact files, not a modified working tree. If the candidate commit changes
+`PRINCIPLES.md`, `GOALS.md`, or `EVIDENCE.md`, those candidate versions must
+still pass the same structural checker. Projects with different fact locations
 can use the existing `check-project.py` directly until a supported guard layout
 is defined. Routine small fixes still need only focused checks.
 
