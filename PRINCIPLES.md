@@ -1,6 +1,6 @@
 # PACE project principles
 
-Maintainer-approved durable project rules. Existing publishing and permission boundaries remain in force.
+Proposed durable project rules for maintainer review. Existing publishing and permission boundaries remain in force.
 
 ## P-01 · Reusable without project coupling
 

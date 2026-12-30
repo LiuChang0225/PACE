@@ -16,50 +16,9 @@ PACE is a reusable framework for agent-native engineering and cooperation. It is
 
 Both layers use the portable [Agent Skills specification](https://agentskills.io/specification). Install them together by default; invoke Coordination only for explicit coordination or existing team work. Core works independently, including on hosts without team delegation. Ordinary single-agent work uses only relevant Core skills and small edits stay direct.
 
-Requires Python 3.8+ and Git 2.24+. The tools use only the Python standard library. Git 2.24 is needed for `rev-parse --end-of-options`; Python 3.8 is needed for assignment expressions in the checker and guard. Hashing does not require Git 2.32 `GIT_CONFIG_GLOBAL`; the documented diff command pins the output with flags that Git 2.24 already accepts.
+Requires Python 3.8+ (assignment expressions) and Git 2.30+ (`rev-parse --end-of-options`). The tools use only the Python standard library. Use the existing project-local setup below; no additional installation is needed on hosts that discover `.agents/skills/`.
 
-### Install the skills
-
-On POSIX/macOS, `init-project.py` installs the selected skills into the project's `.agents/skills/` directory. Cursor discovers that directory, so a project setup needs no second copy step. Use `--core-only` to omit Coordination. For an existing project that should keep its facts and agent instructions unchanged:
-
-```sh
-python3 init-project.py /path/to/existing/project --skills-only
-# Optional: add --core-only to exclude Coordination.
-```
-
-For a user-level install, or a host that does not discover `.agents/skills/`, copy or symlink each complete skill directory. Include `pace-coordination` unless you are installing Core only. From a PACE checkout:
-
-```sh
-# Cursor or another host that discovers .agents/skills, this project
-mkdir -p .agents/skills
-cp -R /path/to/PACE/skills/design-principles .agents/skills/
-cp -R /path/to/PACE/skills/project-goals .agents/skills/
-cp -R /path/to/PACE/skills/empirical-research .agents/skills/
-cp -R /path/to/PACE/skills/pace-coordination .agents/skills/
-
-# Cursor, current user
-mkdir -p ~/.cursor/skills
-cp -R /path/to/PACE/skills/design-principles ~/.cursor/skills/
-cp -R /path/to/PACE/skills/project-goals ~/.cursor/skills/
-cp -R /path/to/PACE/skills/empirical-research ~/.cursor/skills/
-cp -R /path/to/PACE/skills/pace-coordination ~/.cursor/skills/
-
-# Claude Code, this project
-mkdir -p .claude/skills
-cp -R /path/to/PACE/skills/design-principles .claude/skills/
-cp -R /path/to/PACE/skills/project-goals .claude/skills/
-cp -R /path/to/PACE/skills/empirical-research .claude/skills/
-cp -R /path/to/PACE/skills/pace-coordination .claude/skills/
-
-# Claude Code, current user
-mkdir -p ~/.claude/skills
-cp -R /path/to/PACE/skills/design-principles ~/.claude/skills/
-cp -R /path/to/PACE/skills/project-goals ~/.claude/skills/
-cp -R /path/to/PACE/skills/empirical-research ~/.claude/skills/
-cp -R /path/to/PACE/skills/pace-coordination ~/.claude/skills/
-```
-
-To keep a live link to the checkout instead of a copy, replace `cp -R` with `ln -s`. Copy a skill only when that name is absent or the existing contents already match; preserve any existing user version.
+For user-level installation or a different supported host discovery directory, copy or link each complete skill directory only when the destination name is absent. If the name exists, inspect it and preserve the installed version rather than copying over it. Include Coordination unless Core-only was chosen.
 
 ## Use in a project
 
@@ -126,7 +85,7 @@ python3 -B test-control-loop.py
 
 Use the actual intended, already refreshed target ref. A stale local ref cannot
 establish remote freshness.
-The guard ignores Git replacement objects and proves ancestry from raw local commit parent headers, not graft/shallow metadata. Missing ancestry or the bounded traversal limit blocks; no lazy fetch is performed.
+The guard ignores Git replacement objects and rejects ambient repository selectors; it proves ancestry from raw local commit parent headers, not graft/shallow metadata. Missing ancestry or the bounded traversal limit blocks; no lazy fetch is performed.
 The declared scope is exact project-relative paths or directory prefixes ending
 in `/`. Required checks must be pass/exit 0 and tied to that candidate, with real
 artifact paths/hashes, environment and scope. A blocked or unavailable check
@@ -206,22 +165,28 @@ integration/release authority.
 The generated receipt uses the existing Guard schema below. Custom producers
 may supply the same fields directly.
 
-For custom producers, use exact `git --no-replace-objects rev-parse <candidate>`,
-`git --no-replace-objects rev-parse <candidate>^{tree}`, approved base commit and
-SHA-256 of this canonical diff, which pins context, prefixes, color, rename
-detection and algorithm so user Git config cannot change the hash:
+For custom producers, bind the exact base commit, candidate commit and candidate
+tree from Git. The shared collector computes the versioned object delta; prefer
+it to a separately constructed receipt.
 
-```sh
-git --no-replace-objects \
-  -c color.ui=false -c color.diff=false -c core.quotePath=true \
-  -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false \
-  -c diff.context=3 -c diff.algorithm=myers -c diff.renames=false \
-  diff --binary -U3 --no-ext-diff --no-textconv --no-renames --no-color \
-  --no-relative --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers \
-  <base> <candidate>
-```
+`deltaFormat: "git-tree-delta-v1"` hashes the complete changed object roster,
+not a presentation diff. Read both exact commit trees using
+`git --no-replace-objects ls-tree -r -t -z --full-tree <commit>`. Parse each row
+as `mode type 40-hex-object-id TAB path NUL`. Omit nonempty parent directory
+entries (their hashes are implied by descendants); retain explicit empty trees.
+Compare entries by their raw path
+bytes, and for each changed path in byte-sorted order append
+`path NUL old-header NUL new-header NUL` (an absent header is empty).
+Prepend the ASCII format name and one NUL, then SHA-256 the result as
+`objectDeltaSha256`. Scope uses these same changed paths, including gitlinks and
+mode changes. Worktree attributes and diff settings cannot change that roster.
+The Guard still verifies exact commits, tree and raw ancestry; it is not a code
+review or semantic acceptance test.
 
-Receipt collection and Guard use that same command.
+Older receipts carrying `diffSha256` used text-diff semantics. Keep them with
+their exact historical tool for inspecting past evidence; they cannot authorize
+integration through the new Guard. Collect a new draft and obtain a fresh
+independent review before integrating. Do not rename or substitute the old hash.
 
 Small task receipt shape (schematic strings; replace with actual evidence):
 
@@ -232,7 +197,7 @@ Small task receipt shape (schematic strings; replace with actual evidence):
   "outcome": "user result", "baseline": "observed current behavior",
   "target": "approved acceptance", "guardrails": ["keep data"],
   "paths": ["path/to/change"], "requiredChecks": ["native-test"],
-  "candidate": {"base":"<40hex>","commit":"<40hex>","tree":"<40hex>","diffSha256":"<64hex>"},
+  "candidate": {"base":"<40hex>","commit":"<40hex>","tree":"<40hex>","deltaFormat":"git-tree-delta-v1","objectDeltaSha256":"<64hex>"},
   "checks": [{"id":"native-test","candidate":"<40hex>","status":"pass","exit":0,
     "command":"actual command (record only)","environment":"actual platform",
     "scope":"what was tested","artifact":"test.log","sha256":"<64hex>"}],
@@ -248,7 +213,7 @@ canonical JSON of every top-level field **except** `candidate`, `checks`, and
 `review` (`json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`
 in Python). Capture review after the actual candidate/checks; any changed plan
 requires new review. The guard checks IDs from the approved base's three root
-fact files, not a modified working tree. If the candidate commit changes
+fact files, not a modified working tree; fact entries must be regular Git blobs. If the candidate commit changes
 `PRINCIPLES.md`, `GOALS.md`, or `EVIDENCE.md`, those candidate versions must
 still pass the same structural checker. Projects with different fact locations
 can use the existing `check-project.py` directly until a supported guard layout

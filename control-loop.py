@@ -63,27 +63,18 @@ def read_json(path):
     return read_record(Path(path).read_bytes())
 
 
-# Pin every Git observation that can affect recorded hashes. Explicit -c and
-# diff flags override user, system and repository config on Git 2.24+, without
-# GIT_CONFIG_GLOBAL (Git 2.32+). HOME/XDG isolation is extra defense for any
-# remaining config Git might still read.
-GIT_CONFIG_FLAGS = (
-    "-c", "color.ui=false", "-c", "color.diff=false", "-c", "core.quotePath=true",
-    "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-    "-c", "diff.relative=false", "-c", "diff.context=3",
-    "-c", "diff.algorithm=myers", "-c", "diff.renames=false",
-)
-DIFF_FLAGS = (
-    "--binary", "-U3", "--no-ext-diff", "--no-textconv", "--no-renames",
-    "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
-    "--diff-algorithm=myers",
-)
+# Object identities, not presentation diffs, define reviewed scope and hash.
+DELTA_FORMAT = "git-tree-delta-v1"
+REPO_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_NAMESPACE")
 FACT_FILES = (("principles", "PRINCIPLES.md"), ("goals", "GOALS.md"), ("evidence", "EVIDENCE.md"))
 _GIT_HOME = tempfile.TemporaryDirectory(prefix="pace-git-home-")
 Path(_GIT_HOME.name, ".config").mkdir()
 
 
 def git_env():
+    require(not any(k in os.environ for k in REPO_ENV),
+            "ambient Git repository selector set; invoke with explicit project only")
     env = {k: v for k, v in os.environ.items()
            if k not in ("GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")}
     env.update({
@@ -91,6 +82,7 @@ def git_env():
         "XDG_CONFIG_HOME": str(Path(_GIT_HOME.name) / ".config"),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
         "GIT_TERMINAL_PROMPT": "0",
         "LC_ALL": "C",
         "LANG": "C",
@@ -102,7 +94,7 @@ def git(repo, *args):
     # Only fixed commands and explicitly checked arguments; no shell, hooks,
     # record-supplied execution, external diff or textconv.
     result = subprocess.run(
-        ["git", "--no-replace-objects", "--no-optional-locks", *GIT_CONFIG_FLAGS, "-C", str(repo), *args],
+        ["git", "--no-replace-objects", "--no-optional-locks", "-C", str(repo), *args],
         capture_output=True, env=git_env())
     require(result.returncode == 0, "git observation failed: " + args[0])
     return result.stdout
@@ -167,17 +159,56 @@ def verify_artifact(root, row, capture=False):
     return raw
 
 
+def tree_entries(repo, rev, *paths):
+    args = ("--", *paths) if paths else ()
+    raw = git(repo, "ls-tree", "-r", "-t", "-z", "--full-tree", rev, *args)
+    entries = {}
+    for row in raw.split(b"\0"):
+        if not row:
+            continue
+        header, path = row.split(b"\t", 1)
+        require(re.fullmatch(rb"[0-7]{6} (?:blob|commit|tree) [0-9a-f]{40}", header)
+                and path and path not in entries, "invalid tree entry")
+        entries[path] = header
+    # Nonempty directory hashes are implied by their descendants; including
+    # them as separate changes would expand every nested file's scope.
+    # Keep explicitly committed empty trees, which have no descendant row.
+    parents = {path.rsplit(b"/", 1)[0] for path in entries if b"/" in path}
+    return {path: header for path, header in entries.items() if path not in parents}
+
+
+def object_delta(repo, base, commit):
+    before, after = tree_entries(repo, base), tree_entries(repo, commit)
+    h = hashlib.sha256()
+    h.update(DELTA_FORMAT.encode("ascii") + b"\0")
+    changes = []
+    for path in sorted(before.keys() | after.keys()):
+        old, new = before.get(path, b""), after.get(path, b"")
+        if old == new:
+            continue
+        h.update(path + b"\0" + old + b"\0" + new + b"\0")
+        changes.append(path.decode("utf-8", "strict"))
+    return h.hexdigest(), changes
+
+
+def require_delta_format(candidate):
+    require(candidate.get("deltaFormat") == DELTA_FORMAT and "diffSha256" not in candidate,
+            "legacy or unknown candidate delta format; regenerate receipt and review (historic receipts use their pinned tool)")
+
+
 def load_facts(repo, rev, label):
     # Read exact Git objects, not dirty worktree bytes.
     checker = runpy.run_path(str(Path(__file__).with_name("check-project.py")))
     temp = tempfile.TemporaryDirectory(prefix="pace-control-facts-")
     paths = {}
     try:
+        entries = tree_entries(repo, rev, *(name for _, name in FACT_FILES))
         for kind, name in FACT_FILES:
-            try:
-                data = git(repo, "show", rev + ":" + name)
-            except Invalid:
-                raise Invalid(label + " project fact missing: " + name)
+            entry = entries.get(name.encode("utf-8"))
+            require(entry is not None, label + " project fact missing: " + name)
+            require(entry.startswith((b"100644 blob ", b"100755 blob ")),
+                    label + " project fact must be a regular Git blob: " + name)
+            data = git(repo, "cat-file", "blob", entry.split(b" ")[-1].decode("ascii"))
             path = Path(temp.name) / name
             path.write_bytes(data)
             paths[kind] = path
@@ -235,9 +266,9 @@ def observe_candidate(repo, base, commit, target_ref):
     tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
     require(hex_id(tree, 40), "exact candidate tree required")
     raw_ancestor(repo, base, commit)
-    actual_diff = digest(git(repo, "diff", *DIFF_FLAGS, base, commit))
-    changes = [v.decode("utf-8", "strict") for v in git(repo, "diff", "--name-only", "-z", *DIFF_FLAGS, base, commit).split(b"\0") if v]
-    return {"base": base, "commit": commit, "tree": tree, "diffSha256": actual_diff}, changes
+    delta, changes = object_delta(repo, base, commit)
+    return {"base": base, "commit": commit, "tree": tree, "deltaFormat": DELTA_FORMAT,
+            "objectDeltaSha256": delta}, changes
 
 
 def verify_plan_scope(repo, record, base, commit, changes, allowed):
@@ -290,10 +321,10 @@ def guard(repo, record, evidence_root, target_ref):
     candidate = record["candidate"]
     base, commit, tree = (candidate.get(k) for k in ("base", "commit", "tree"))
     require(all(hex_id(v, 40) for v in (base, commit, tree)), "exact candidate SHA/tree required")
+    require_delta_format(candidate)
     observed, changes = observe_candidate(repo, base, commit, target_ref)
     require(observed["tree"] == tree, "candidate tree mismatch")
-    actual_diff = observed["diffSha256"]
-    require(candidate.get("diffSha256") == actual_diff, "candidate diff hash mismatch")
+    require(candidate == observed, "candidate object delta mismatch")
     verify_plan_scope(repo, record, base, commit, changes, allowed)
     root = Path(evidence_root).resolve(strict=True)
     require(root.is_dir(), "invalid evidence root")
@@ -318,7 +349,7 @@ def guard(repo, record, evidence_root, target_ref):
     # Compare again after evidence checks, not just an early snapshot.
     require(target_base(repo, target_ref) == base, "target ref changed during check")
     return {"state": "ready-for-integration-review", "candidate": commit, "tree": tree,
-            "diffSha256": actual_diff, "planSha256": plan_hash, "targetBase": base, "paths": changes,
+            "deltaFormat": DELTA_FORMAT, "objectDeltaSha256": observed["objectDeltaSha256"], "planSha256": plan_hash, "targetBase": base, "paths": changes,
             "limits": review["limits"], "errors": [],
             "authority": "structural receipt only; no merge, approval, semantic correctness or release authority"}
 
@@ -396,6 +427,7 @@ def receipt(repo, record, input_hash, evidence_root, target_ref, candidate_ref, 
         require(digest(receipt_bytes(record)) == input_hash, "exact draft hash requires unchanged generated draft")
         candidate = record["candidate"]
         base, commit = candidate.get("base"), candidate.get("commit")
+        require_delta_format(candidate)
         observed, changes = observe_candidate(repo, base, commit, target_ref)
         require(candidate == observed, "draft candidate identity changed")
         verify_plan_scope(repo, record, base, commit, changes, allowed)

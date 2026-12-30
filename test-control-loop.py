@@ -10,19 +10,7 @@ import unittest
 
 CLI = Path(__file__).with_name("control-loop.py")
 sha = lambda data: hashlib.sha256(data).hexdigest()
-GIT_CONFIG_FLAGS = (
-    "-c", "color.ui=false", "-c", "color.diff=false", "-c", "core.quotePath=true",
-    "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-    "-c", "diff.relative=false", "-c", "diff.context=3",
-    "-c", "diff.algorithm=myers", "-c", "diff.renames=false",
-)
-DIFF_FLAGS = (
-    "--binary", "-U3", "--no-ext-diff", "--no-textconv", "--no-renames",
-    "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
-    "--diff-algorithm=myers",
-)
-CANONICAL_DIFF = ("--no-replace-objects", *GIT_CONFIG_FLAGS, "diff", *DIFF_FLAGS)
-
+DELTA_FORMAT = "git-tree-delta-v1"
 
 class ControlLoop(unittest.TestCase):
     def setUp(self):
@@ -57,7 +45,7 @@ class ControlLoop(unittest.TestCase):
             "paths": ["change.txt"], "requiredChecks": ["scope-test"],
             "candidate": {"base": base, "commit": candidate,
                           "tree": self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-                          "diffSha256": sha(self.git(*CANONICAL_DIFF, base, candidate))},
+                          "deltaFormat": DELTA_FORMAT, "objectDeltaSha256": self.delta(base, candidate)},
             "checks": [{"id": "scope-test", "candidate": candidate, "status": "pass",
                         "exit": 0, "command": "fixture command (record only)",
                         "environment": "synthetic", "scope": "fixture only",
@@ -96,6 +84,20 @@ class ControlLoop(unittest.TestCase):
             env=self.git_env(),
         )
 
+    def delta(self, base, candidate):
+        # Independent encoding oracle, using full unquoted tree entry records.
+        def read(rev):
+            data = self.git("--no-replace-objects", "ls-tree", "-r", "-t", "-z", "--full-tree", rev)
+            pairs = [row.split(b"\t", 1) for row in data.split(b"\0") if row]
+            return {path: head for head, path in pairs
+                    if not any(other.startswith(path + b"/") for _, other in pairs)}
+        a, b = read(base), read(candidate)
+        payload = DELTA_FORMAT.encode() + b"\0"
+        for path in sorted(set(a) | set(b)):
+            if a.get(path) != b.get(path):
+                payload += b"\0".join((path, a.get(path, b""), b.get(path, b""), b""))
+        return sha(payload)
+
     def refresh_plan_hash(self):
         plan = {k: v for k, v in self.record.items() if k not in ("candidate", "checks", "review")}
         self.record["review"]["planSha256"] = sha(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
@@ -103,12 +105,15 @@ class ControlLoop(unittest.TestCase):
     def recommit(self, message="updated"):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
+        return self.refresh_candidate()
+
+    def refresh_candidate(self):
         base = self.record["candidate"]["base"]
         candidate = self.git("rev-parse", "HEAD").decode().strip()
         self.record["candidate"].update(
             commit=candidate,
             tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-            diffSha256=sha(self.git(*CANONICAL_DIFF, base, candidate)),
+            objectDeltaSha256=self.delta(base, candidate),
         )
         self.record["checks"][0]["candidate"] = candidate
         self.record["review"]["candidate"] = candidate
@@ -140,7 +145,7 @@ class ControlLoop(unittest.TestCase):
         self.git("replace", original, replacement)
         self.record["candidate"].update(
             tree=self.git("rev-parse", original + "^{tree}").decode().strip(),
-            diffSha256=sha(self.git(*CANONICAL_DIFF, base, original)),
+            objectDeltaSha256=self.delta(base, original),
         )
         self.assertNotEqual(self.git("--no-replace-objects", "rev-parse", original + "^{tree}").decode().strip(),
                             self.record["candidate"]["tree"])
@@ -152,7 +157,7 @@ class ControlLoop(unittest.TestCase):
         orphan = self.git("commit-tree", tree, "-m", "unrelated").decode().strip()
         (self.repo / ".git/info/grafts").write_text(orphan + " " + base + "\n")
         self.record["candidate"].update(commit=orphan,
-            diffSha256=sha(self.git(*CANONICAL_DIFF, base, orphan)))
+            objectDeltaSha256=self.delta(base, orphan))
         self.record["checks"][0]["candidate"] = orphan
         self.record["review"]["candidate"] = orphan
         self.guard(1, "ancestry")
@@ -172,7 +177,7 @@ class ControlLoop(unittest.TestCase):
         new = self.git("rev-parse", "HEAD").decode().strip()
         self.record["candidate"].update(commit=new,
             tree=self.git("rev-parse", "HEAD^{tree}").decode().strip(),
-            diffSha256=sha(self.git(*CANONICAL_DIFF, self.record["candidate"]["base"], new)))
+            objectDeltaSha256=self.delta(self.record["candidate"]["base"], new))
         self.guard(1, "candidate")
 
     def test_target_ref_advanced(self):
@@ -263,26 +268,78 @@ class ControlLoop(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
         }
 
-    def test_canonical_diff_hash_ignores_diff_context_and_related_config(self):
+    def test_object_delta_hash_ignores_diff_config_and_attributes(self):
         env = self.hostile_git_env()
-        documented = sha(subprocess.check_output(
-            ["git", "-C", str(self.repo), *CANONICAL_DIFF,
-             self.record["candidate"]["base"], self.record["candidate"]["commit"]],
-            env=env,
-        ))
-        self.assertEqual(documented, self.record["candidate"]["diffSha256"])
-        unpinned = sha(subprocess.check_output(
-            ["git", "-C", str(self.repo), "diff", "--binary", "--no-ext-diff",
-             "--no-textconv", "--no-renames", self.record["candidate"]["base"],
-             self.record["candidate"]["commit"]],
-            env=env,
-        ))
-        self.assertNotEqual(unpinned, documented)
+        for key, value in (("diff.ignoreSubmodules", "all"), ("core.abbrev", "4"),
+                           ("diff.indentHeuristic", "false")):
+            self.git("config", key, value)
+        (self.repo / ".gitattributes").write_text("change.txt -diff\n")
+        (self.repo / ".git/info/attributes").write_text("change.txt -diff\n")
+        documented = self.delta(self.record["candidate"]["base"], self.record["candidate"]["commit"])
+        self.assertEqual(documented, self.record["candidate"]["objectDeltaSha256"])
         self.assertEqual(self.guard(env=env)["state"], "ready-for-integration-review")
         draft = self.root.resolve() / "hostile-draft.json"
         status = self.collect(self.plan_declaration(), draft, "--candidate", "HEAD", stdin=True, env=env)
         self.assertEqual(status["state"], "draft-no-review")
-        self.assertEqual(json.loads(draft.read_bytes())["candidate"]["diffSha256"], documented)
+        self.assertEqual(json.loads(draft.read_bytes())["candidate"]["objectDeltaSha256"], documented)
+
+    def test_ignored_gitlink_cannot_hide_out_of_scope_change(self):
+        base = self.record["candidate"]["base"]
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{base},excluded-link")
+        self.git("commit", "-qm", "gitlink")
+        self.refresh_candidate()
+        expected = self.record["candidate"]["objectDeltaSha256"]
+        self.git("config", "diff.ignoreSubmodules", "all")
+        self.git("config", "core.abbrev", "4")
+        self.assertEqual(expected, self.delta(base, self.record["candidate"]["commit"]))
+        self.guard(1, "scope")
+        self.record["paths"].append("excluded-link")
+        self.refresh_plan_hash()
+        self.assertEqual(set(self.guard()["paths"]), {"change.txt", "excluded-link"})
+
+    def test_nested_file_does_not_expand_parent_scope(self):
+        (self.repo / "folder").mkdir()
+        (self.repo / "folder/inside.txt").write_text("new")
+        self.recommit()
+        self.record["paths"].append("folder/inside.txt")
+        self.refresh_plan_hash()
+        self.assertEqual(set(self.guard()["paths"]), {"change.txt", "folder/inside.txt"})
+
+    def test_explicit_empty_tree_is_in_scope(self):
+        def mktree(data):
+            return subprocess.check_output(
+                ["git", "-C", str(self.repo), "mktree"], input=data, env=self.git_env()).decode().strip()
+        empty = mktree(b"")
+        tree = mktree(self.git("ls-tree", "HEAD") + f"040000 tree {empty}\tempty-folder\n".encode())
+        candidate = self.git("commit-tree", tree, "-p", "HEAD", "-m", "empty folder").decode().strip()
+        self.git("update-ref", "HEAD", candidate)
+        self.refresh_candidate()
+        self.guard(1, "scope")
+        self.record["paths"].append("empty-folder")
+        self.refresh_plan_hash()
+        self.assertEqual(set(self.guard()["paths"]), {"change.txt", "empty-folder"})
+
+    def test_ambient_repository_selector_rejected(self):
+        env = self.git_env({"GIT_DIR": str(self.repo / ".git"), "GIT_WORK_TREE": str(self.repo)})
+        self.guard(1, "ambient Git repository selector", env=env)
+        draft = self.root.resolve() / "ambient-draft.json"
+        self.collect(self.plan_declaration(), draft, "--candidate", "HEAD", stdin=True, env=env,
+                     expected=1, reason="ambient Git repository selector")
+        self.assertFalse(draft.exists())
+
+    def test_regular_candidate_fact_required(self):
+        (self.repo / "EVIDENCE.md").unlink()
+        (self.repo / "EVIDENCE.md").symlink_to("P-01 G-01")
+        self.recommit()
+        self.record["paths"].append("EVIDENCE.md")
+        self.refresh_plan_hash()
+        self.guard(1, "regular Git blob")
+
+    def test_legacy_delta_receipt_requires_fresh_review(self):
+        c = self.record["candidate"]
+        c.pop("deltaFormat")
+        c["diffSha256"] = c.pop("objectDeltaSha256")
+        self.guard(1, "regenerate receipt and review")
 
     def collect(self, record, output, *args, expected=0, reason=None, stdin=False, env=None):
         cmd = [sys.executable, "-B", str(CLI), "receipt", str(self.repo),

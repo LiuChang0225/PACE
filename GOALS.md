@@ -1,6 +1,6 @@
 # PACE project goals
 
-Maintainer-approved maintainable outcomes, not work or test counts as success proxies.
+Proposed maintainable outcomes, not work or test counts as success proxies.
 
 ## G-01 · Reusable project adoption
 
