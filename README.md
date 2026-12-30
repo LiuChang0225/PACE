@@ -4,7 +4,7 @@
 
 PACE is a reusable framework for agent-native engineering and cooperation. It is an open-source development toolkit, not a product runtime, project task tracker, or release authority.
 
-![PACE architecture: Core judgment skills, optional Coordination, project facts kept in the owning repository, and optional offline controls.](docs/pace-architecture.svg)
+![PACE architecture: Core judgment skills, optional Coordination, project facts kept in the owning repository, and optional offline controls.](docs/pace-architecture.jpg)
 
 ## Quick Start (One-Command Setup)
 
