@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only development candidate guard and paired assessment; never grants release authority."""
+"""Candidate guard, receipt collection and paired assessment; never grants release authority."""
 import argparse
 import hashlib
 import json
@@ -47,17 +47,20 @@ def unique_text(value, reason):
     return rows
 
 
-def read_json(path):
+def read_record(raw):
     def pairs(items):
         result = {}
         for key, value in items:
             require(key not in result, "duplicate JSON key")
             result[key] = value
         return result
-    raw = Path(path).read_bytes()
     value = json.loads(raw, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(Invalid("non-finite JSON")))
     require(isinstance(value, dict) and type(value.get("schema")) is int and value["schema"] == 1, "invalid record schema")
     return value, digest(raw)
+
+
+def read_json(path):
+    return read_record(Path(path).read_bytes())
 
 
 def git(repo, *args):
@@ -99,12 +102,12 @@ def relative_path(value, allow_dir=False):
     return value
 
 
-def verify_artifact(root, row):
-    member = relative_path(row.get("artifact"))
-    require(hex_id(row.get("sha256"), 64), "invalid artifact hash")
+def artifact_hash(root, member, capture=False):
+    member = relative_path(member)
     path = root / member
     require(path.resolve(strict=True) == path and path.is_file(), "artifact not a direct file in evidence root")
     h = hashlib.sha256()
+    parts = [] if capture else None
     identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     before = path.stat()
     with path.open("rb") as f:
@@ -112,9 +115,20 @@ def verify_artifact(root, row):
         require(stat.S_ISREG(opened.st_mode) and identity(opened) == identity(before), "artifact identity changed")
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
+            if parts is not None:
+                parts.append(chunk)
         require(identity(os.fstat(f.fileno())) == identity(before) and identity(path.stat()) == identity(before)
                 and path.resolve(strict=True) == path, "artifact identity changed")
-    require(h.hexdigest() == row["sha256"], "artifact hash mismatch: " + member)
+    return (h.hexdigest(), b"".join(parts)) if parts is not None else h.hexdigest()
+
+
+def verify_artifact(root, row, capture=False):
+    member = relative_path(row.get("artifact"))
+    require(hex_id(row.get("sha256"), 64), "invalid artifact hash")
+    result = artifact_hash(root, member, capture)
+    actual, raw = result if capture else (result, None)
+    require(actual == row["sha256"], "artifact hash mismatch: " + member)
+    return raw
 
 
 def canonical_ids(repo, base):
@@ -133,36 +147,93 @@ def canonical_ids(repo, base):
                 for kind, prefix in (("principles", "P-"), ("goals", "G-"))}
 
 
-def guard(repo, record, evidence_root, target_ref):
+def plan_fields(record):
     require(re.fullmatch(r"(?:https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*|local:[A-Za-z0-9_.-]+)",
                          record.get("task", "")), "explicit issue or local task reference required")
     require(all(text(record.get(k)) for k in ("author", "outcome", "baseline", "target")), "missing task outcome/owner/baseline/target")
     unique_text(record.get("guardrails"), "missing guardrails")
     allowed = [relative_path(v, allow_dir=True) for v in unique_text(record.get("paths"), "empty scope")]
     required = set(unique_text(record.get("requiredChecks"), "missing required checks"))
-    candidate = record["candidate"]
-    base, commit, tree = (candidate.get(k) for k in ("base", "commit", "tree"))
-    require(all(hex_id(v, 40) for v in (base, commit, tree)), "exact candidate SHA/tree required")
-    require(base != commit, "candidate equals base")
+    return allowed, required
+
+
+def target_base(repo, target_ref):
     require(isinstance(target_ref, str) and target_ref.startswith(("refs/heads/", "refs/remotes/")),
             "explicit caller-selected target ref required")
     git(repo, "check-ref-format", target_ref)
-    require(git(repo, "rev-parse", "--verify", "--end-of-options", target_ref + "^{commit}").decode().strip() == base,
-            "target ref no longer equals reviewed base")
+    return git(repo, "rev-parse", "--verify", "--end-of-options", target_ref + "^{commit}").decode().strip()
+
+
+def observe_candidate(repo, base, commit, target_ref):
+    require(all(hex_id(v, 40) for v in (base, commit)), "exact candidate SHA required")
+    require(base != commit, "candidate equals base")
+    require(target_base(repo, target_ref) == base, "target ref no longer equals reviewed base")
     for ref in (base, commit):
         require(git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip() == ref,
                 "candidate/base is not exact commit")
-    require(git(repo, "rev-parse", commit + "^{tree}").decode().strip() == tree, "candidate tree mismatch")
+    tree = git(repo, "rev-parse", commit + "^{tree}").decode().strip()
+    require(hex_id(tree, 40), "exact candidate tree required")
     raw_ancestor(repo, base, commit)
     diff_flags = ("--no-ext-diff", "--no-textconv", "--no-renames")
     actual_diff = digest(git(repo, "diff", "--binary", *diff_flags, base, commit))
-    require(candidate.get("diffSha256") == actual_diff, "candidate diff hash mismatch")
     changes = [v.decode("utf-8", "strict") for v in git(repo, "diff", "--name-only", "-z", *diff_flags, base, commit).split(b"\0") if v]
+    return {"base": base, "commit": commit, "tree": tree, "diffSha256": actual_diff}, changes
+
+
+def verify_plan_scope(repo, record, base, changes, allowed):
     require(changes and all(any(p == name or p.endswith("/") and name.startswith(p) for p in allowed) for name in changes),
             "changed paths outside declared scope")
     declared = canonical_ids(repo, base)
     for kind in ("principles", "goals"):
         require(set(unique_text(record.get(kind), "missing " + kind)) <= declared[kind], "unknown " + kind + " in reviewed base")
+
+
+def plan_digest(record):
+    plan = {k: v for k, v in record.items() if k not in ("candidate", "checks", "review")}
+    return digest(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
+
+
+def receipt_bytes(record):
+    return (json.dumps(record, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+
+
+_REVIEW_FIELDS = {"schema", "draftSha256", "reviewer", "verdict", "scope", "limits"}
+
+
+def verify_review_declaration(root, record):
+    review = record["review"]
+    raw = verify_artifact(root, review, capture=True)
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        parsed = None
+    # Legacy review artifacts need not be JSON; a declaration carrying the
+    # explicit collector identity may never silently downgrade to legacy.
+    marked = "draftSha256" in review
+    declared = isinstance(parsed, dict) and "draftSha256" in parsed
+    if not marked and not declared:
+        return
+    require(marked, "collected review draft identity missing")
+    declaration, _ = read_record(raw)
+    require(set(declaration) == _REVIEW_FIELDS, "invalid collected review declaration")
+    require(all(review.get(k) == declaration[k] for k in ("reviewer", "verdict", "scope", "limits")),
+            "review declaration metadata mismatch")
+    draft = {k: v for k, v in record.items() if k != "review"}
+    require(hex_id(review["draftSha256"], 64)
+            and review["draftSha256"] == declaration["draftSha256"] == digest(receipt_bytes(draft)),
+            "review declaration draft hash mismatch")
+
+
+def guard(repo, record, evidence_root, target_ref):
+    allowed, required = plan_fields(record)
+    candidate = record["candidate"]
+    base, commit, tree = (candidate.get(k) for k in ("base", "commit", "tree"))
+    require(all(hex_id(v, 40) for v in (base, commit, tree)), "exact candidate SHA/tree required")
+    observed, changes = observe_candidate(repo, base, commit, target_ref)
+    require(observed["tree"] == tree, "candidate tree mismatch")
+    actual_diff = observed["diffSha256"]
+    require(candidate.get("diffSha256") == actual_diff, "candidate diff hash mismatch")
+    verify_plan_scope(repo, record, base, changes, allowed)
     root = Path(evidence_root).resolve(strict=True)
     require(root.is_dir(), "invalid evidence root")
     seen = set()
@@ -180,17 +251,122 @@ def guard(repo, record, evidence_root, target_ref):
     require(review.get("candidate") == commit and review.get("verdict") == "go", "review candidate or verdict mismatch")
     require(text(review.get("scope")), "review scope missing")
     unique_text(review.get("limits"), "review limits required")
-    verify_artifact(root, review)
-    plan = {k: v for k, v in record.items() if k not in ("candidate", "checks", "review")}
-    plan_hash = digest(json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
+    verify_review_declaration(root, record)
+    plan_hash = plan_digest(record)
     require(review.get("planSha256") == plan_hash, "review plan hash mismatch")
     # Compare again after evidence checks, not just an early snapshot.
-    require(git(repo, "rev-parse", "--verify", "--end-of-options", target_ref + "^{commit}").decode().strip() == base,
-            "target ref changed during check")
+    require(target_base(repo, target_ref) == base, "target ref changed during check")
     return {"state": "ready-for-integration-review", "candidate": commit, "tree": tree,
             "diffSha256": actual_diff, "planSha256": plan_hash, "targetBase": base, "paths": changes,
             "limits": review["limits"], "errors": [],
             "authority": "structural receipt only; no merge, approval, semantic correctness or release authority"}
+
+
+_PLAN_FIELDS = {"schema", "task", "author", "principles", "goals", "outcome", "baseline",
+                "target", "guardrails", "paths", "requiredChecks", "checks"}
+_CHECK_FIELDS = {"id", "status", "exit", "command", "environment", "scope", "artifact"}
+
+
+def receipt_checks(root, rows, required, commit, collect):
+    result, seen = [], set()
+    for row in array(rows):
+        expected = _CHECK_FIELDS if collect else _CHECK_FIELDS | {"candidate", "sha256"}
+        require(isinstance(row, dict) and set(row) == expected, "unexpected check fields")
+        name = row["id"]
+        require(text(name) and name in required and name not in seen, "unknown or duplicate required check")
+        seen.add(name)
+        require(all(text(row[k]) for k in ("status", "command", "environment", "scope"))
+                and type(row["exit"]) is int, "check status/exit/command/environment/scope must be declared")
+        require(row["status"] != "pass" or row["exit"] == 0, "declared pass has nonzero exit")
+        if collect:
+            result.append({**row, "candidate": commit, "sha256": artifact_hash(root, row["artifact"])})
+        else:
+            require(row["candidate"] == commit, "check candidate mismatch")
+            verify_artifact(root, row)
+            result.append(row)
+    return result
+
+
+def write_new_receipt(output, data):
+    # Only a new explicit regular path. Resolve parent first; no existing file,
+    # symlink or hardlink can be replaced. Pin directory on POSIX when supported.
+    path = Path(output).absolute()
+    parent = path.parent.resolve(strict=True)
+    require(parent == path.parent and parent.is_dir() and path.name not in ("", ".", ".."),
+            "receipt output requires a direct existing directory")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    if os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY"):
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            require(parent.resolve(strict=True) == parent and os.path.samestat(parent.stat(), os.fstat(fd)),
+                    "receipt output directory changed")
+            out = os.open(path.name, flags, 0o600, dir_fd=fd)
+            with os.fdopen(out, "wb") as f:
+                f.write(data)
+        finally:
+            os.close(fd)
+    else:
+        with os.fdopen(os.open(parent / path.name, flags, 0o600), "wb") as f:
+            f.write(data)
+
+
+def receipt(repo, record, input_hash, evidence_root, target_ref, candidate_ref, review_artifact, output):
+    root = Path(evidence_root).resolve(strict=True)
+    require(root.is_dir(), "invalid evidence root")
+    allowed, required = plan_fields(record)
+    if review_artifact is None:
+        require(set(record) == _PLAN_FIELDS and text(candidate_ref),
+                "provide a plan/check declaration without candidate or review and --candidate")
+        require(candidate_ref == "HEAD" or hex_id(candidate_ref, 40)
+                or candidate_ref.startswith(("refs/heads/", "refs/remotes/")),
+                "candidate must be HEAD, exact commit, or full branch ref")
+        if candidate_ref.startswith("refs/"):
+            git(repo, "check-ref-format", candidate_ref)
+        commit = git(repo, "rev-parse", "--verify", "--end-of-options", candidate_ref + "^{commit}").decode().strip()
+        base = target_base(repo, target_ref)
+        candidate, changes = observe_candidate(repo, base, commit, target_ref)
+        verify_plan_scope(repo, record, base, changes, allowed)
+        result = {**record, "candidate": candidate,
+                  "checks": receipt_checks(root, record["checks"], required, commit, True)}
+        state = "draft-no-review"
+    else:
+        require(set(record) == _PLAN_FIELDS | {"candidate"} and candidate_ref is None,
+                "provide the generated draft and --review, without --candidate")
+        require(digest(receipt_bytes(record)) == input_hash, "exact draft hash requires unchanged generated draft")
+        candidate = record["candidate"]
+        base, commit = candidate.get("base"), candidate.get("commit")
+        observed, changes = observe_candidate(repo, base, commit, target_ref)
+        require(candidate == observed, "draft candidate identity changed")
+        verify_plan_scope(repo, record, base, changes, allowed)
+        receipt_checks(root, record["checks"], required, commit, False)
+        # The independent reviewer attests the printed exact draft hash; a
+        # previously used declaration cannot be rebound to changed input.
+        member = relative_path(review_artifact)
+        review_hash, raw = artifact_hash(root, member, capture=True)
+        declaration, _ = read_record(raw)
+        require(set(declaration) == _REVIEW_FIELDS
+                and declaration["draftSha256"] == input_hash, "review must attest exact draft hash")
+        require(text(declaration["reviewer"]) and declaration["reviewer"].strip().casefold() != record["author"].strip().casefold(),
+                "independent reviewer declaration required")
+        require(declaration["verdict"] in ("go", "no-go") and text(declaration["scope"]), "explicit review verdict/scope required")
+        unique_text(declaration["limits"], "review limits required")
+        review = {k: declaration[k] for k in ("reviewer", "verdict", "scope", "limits")}
+        review.update(candidate=commit, planSha256=plan_digest(record), artifact=member, sha256=review_hash,
+                      draftSha256=input_hash)
+        result = {**record, "review": review}
+        if review["verdict"] == "go":
+            guard(repo, result, root, target_ref)
+        state = "review-attached-run-guard"
+    require(target_base(repo, target_ref) == base, "target ref changed during collection")
+    if review_artifact is None:
+        require(git(repo, "rev-parse", "--verify", "--end-of-options", candidate_ref + "^{commit}").decode().strip() == commit,
+                "candidate ref changed during collection")
+    data = receipt_bytes(result)
+    write_new_receipt(output, data)
+    return {"state": state, "receiptSha256": digest(data), "candidate": commit, "targetBase": base,
+            "planSha256": plan_digest(result), "errors": [],
+            "authority": "local ref and declared evidence only; no approval, network refresh or release authority"}
+
 
 
 def assess(plan, plan_hash, scores, scores_hash, reveal, evidence_root):
@@ -268,6 +444,13 @@ def main():
     for name in ("repository", "record", "evidence_root"):
         g.add_argument(name, type=Path)
     g.add_argument("--target-ref", required=True)
+    r = sub.add_parser("receipt", help="collect draft or independently declared review; never overwrite")
+    for name in ("repository", "record", "evidence_root"):
+        r.add_argument(name, type=Path)
+    r.add_argument("--target-ref", required=True)
+    r.add_argument("--candidate")
+    r.add_argument("--review", help="review declaration relative to evidence root")
+    r.add_argument("--output", type=Path, required=True)
     a = sub.add_parser("assess")
     for name in ("plan", "scores", "reveal", "evidence_root"):
         a.add_argument(name, type=Path)
@@ -276,6 +459,9 @@ def main():
         if args.action == "guard":
             record, _ = read_json(args.record)
             result = guard(args.repository, record, args.evidence_root, args.target_ref)
+        elif args.action == "receipt":
+            record, record_hash = read_record(sys.stdin.buffer.read()) if str(args.record) == "-" else read_json(args.record)
+            result = receipt(args.repository, record, record_hash, args.evidence_root, args.target_ref, args.candidate, args.review, args.output)
         else:
             plan, plan_hash = read_json(args.plan)
             scores, scores_hash = read_json(args.scores)

@@ -173,6 +173,177 @@ class ControlLoop(unittest.TestCase):
         (self.repo / "GOALS.md").write_text("## G-99\n")
         self.assertEqual(self.guard()["state"], "ready-for-integration-review")
 
+    def collect(self, record, output, *args, expected=0, reason=None, stdin=False):
+        cmd = [sys.executable, "-B", str(CLI), "receipt", str(self.repo),
+               "-" if stdin else str(record), str(self.evidence), "--target-ref", "refs/heads/fixture-base",
+               "--output", str(output), *args]
+        r = subprocess.run(cmd, input=json.dumps(record) if stdin else None, capture_output=True, text=True)
+        self.assertEqual(r.returncode, expected, r.stdout + r.stderr)
+        result = json.loads(r.stdout)
+        if reason:
+            self.assertIn(reason, " ".join(result["errors"]))
+        return result
+
+    def plan_declaration(self):
+        plan = {k: v for k, v in self.record.items() if k not in ("candidate", "review")}
+        plan["checks"] = [{k: v for k, v in row.items() if k not in ("candidate", "sha256")} for row in plan["checks"]]
+        return plan
+
+    def make_draft(self, plan=None):
+        output = self.root.resolve() / "draft.json"
+        status = self.collect(self.plan_declaration() if plan is None else plan, output,
+                              "--candidate", "HEAD", stdin=True)
+        self.assertEqual(status["state"], "draft-no-review")
+        self.assertEqual(status["receiptSha256"], sha(output.read_bytes()))
+        return output
+
+    def reviewer_fixture(self, draft, reviewer="fixture-reviewer", verdict="go"):
+        # Unit fixture declaration, not a real independent product review.
+        path = self.evidence / "fixture-review.json"
+        path.write_text(json.dumps({"schema": 1, "draftSha256": sha(draft.read_bytes()), "reviewer": reviewer,
+                                    "verdict": verdict, "scope": "unit fixture", "limits": ["synthetic only"]}))
+        return path.name
+
+    def test_receipt_draft_and_explicit_review_same_guard(self):
+        draft = self.make_draft()
+        content = json.loads(draft.read_bytes())
+        self.assertEqual(content["candidate"], self.record["candidate"])
+        self.assertEqual(content["checks"], self.record["checks"])
+        self.assertNotIn("review", content)
+        self.record = content
+        self.guard(1, "review")
+        review = self.reviewer_fixture(draft)
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        self.assertEqual(self.record["review"]["sha256"], sha((self.evidence / review).read_bytes()))
+        self.assertEqual(self.guard()["state"], "ready-for-integration-review")
+
+    def test_collected_no_go_cannot_be_flipped_in_reviewed_receipt(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft, verdict="no-go")
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        self.guard(1, "verdict")
+        self.record["review"]["verdict"] = "go"
+        self.guard(1, "review declaration metadata mismatch")
+
+    def test_collected_review_cannot_rebind_changed_check_evidence(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft)
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        self.guard()
+        changed = b"different evidence after review\n"
+        (self.evidence / "test.log").write_bytes(changed)
+        self.record["checks"][0].update(command="different command", scope="different scope", sha256=sha(changed))
+        self.guard(1, "review declaration draft hash mismatch")
+
+    def test_collected_review_marker_cannot_be_removed(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft)
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", review)
+        self.record = json.loads(final.read_bytes())
+        del self.record["review"]["draftSha256"]
+        self.guard(1, "collected review draft identity missing")
+
+    def test_collected_review_requires_original_generated_draft_bytes(self):
+        draft = self.make_draft()
+        changed = self.root.resolve() / "reformatted-draft.json"
+        changed.write_text(json.dumps(json.loads(draft.read_bytes())))
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(changed, final, "--review", self.reviewer_fixture(changed),
+                     expected=1, reason="exact draft hash")
+        self.assertFalse(final.exists())
+
+    def test_legacy_nonjson_review_still_works(self):
+        artifact = b"legacy review log\n"
+        (self.evidence / "review.json").write_bytes(artifact)
+        self.record["review"]["sha256"] = sha(artifact)
+        self.guard()
+
+    def test_receipt_preserves_failed_or_missing_checks(self):
+        plan = self.plan_declaration()
+        plan["checks"][0].update(status="fail", exit=7)
+        draft = self.make_draft(plan)
+        content = json.loads(draft.read_bytes())
+        self.assertEqual((content["checks"][0]["status"], content["checks"][0]["exit"]), ("fail", 7))
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft), expected=1, reason="not pass")
+        self.assertFalse(final.exists())
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft, verdict="no-go"))
+        self.record = json.loads(final.read_bytes())
+        self.assertEqual(self.record["review"]["verdict"], "no-go")
+        self.guard(1, "not pass")
+        missing = self.root.resolve() / "incomplete.json"
+        plan["checks"] = []
+        self.collect(plan, missing, "--candidate", "HEAD", stdin=True)
+        self.record = json.loads(missing.read_bytes())
+        self.guard(1, "missing required checks")
+
+    def test_receipt_rejects_stale_draft_and_target(self):
+        draft = self.make_draft()
+        review = self.reviewer_fixture(draft)
+        changed = self.root.resolve() / "changed.json"
+        content = json.loads(draft.read_bytes())
+        content["target"] = "new goal after review"
+        changed.write_text(json.dumps(content))
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(changed, final, "--review", review, expected=1, reason="exact draft hash")
+        self.assertFalse(final.exists())
+        self.git("branch", "-f", "fixture-base", "HEAD")
+        self.collect(draft, final, "--review", review, expected=1, reason="target ref")
+        self.assertFalse(final.exists())
+
+    def test_receipt_refuses_stale_artifact_or_self_review(self):
+        draft = self.make_draft()
+        final = self.root.resolve() / "reviewed.json"
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft, reviewer=" AUTHOR "),
+                     expected=1, reason="independent reviewer")
+        (self.evidence / "test.log").write_text("changed evidence")
+        self.collect(draft, final, "--review", self.reviewer_fixture(draft),
+                     expected=1, reason="artifact hash mismatch")
+        self.assertFalse(final.exists())
+
+    def test_receipt_does_not_run_declared_command_or_overwrite(self):
+        plan = self.plan_declaration()
+        marker = self.root / "never-executed"
+        plan["checks"][0]["command"] = f"touch {marker}"
+        draft = self.make_draft(plan)
+        self.assertFalse(marker.exists())
+        original = draft.read_bytes()
+        self.collect(plan, draft, "--candidate", "HEAD", stdin=True, expected=1)
+        self.assertEqual(draft.read_bytes(), original)
+        alias = self.root.resolve() / "alias.json"
+        alias.symlink_to(draft)
+        self.collect(plan, alias, "--candidate", "HEAD", stdin=True, expected=1)
+        self.assertEqual(draft.read_bytes(), original)
+        directory_alias = self.root.resolve() / "alias-dir"
+        directory_alias.symlink_to(self.evidence.resolve(), target_is_directory=True)
+        self.collect(plan, directory_alias / "unexpected.json", "--candidate", "HEAD", stdin=True,
+                     expected=1, reason="direct existing directory")
+        self.assertFalse((self.evidence / "unexpected.json").exists())
+
+    def test_receipt_file_input_scope_and_explicit_checks(self):
+        plan = self.plan_declaration()
+        input_file = self.root / "plan.json"
+        output = self.root.resolve() / "draft.json"
+        plan["paths"] = ["unrelated.txt"]
+        input_file.write_text(json.dumps(plan))
+        self.collect(input_file, output, "--candidate", "HEAD", expected=1, reason="outside declared scope")
+        plan["paths"] = ["change.txt"]
+        plan["checks"][0]["artifact"] = "../outside.log"
+        input_file.write_text(json.dumps(plan))
+        self.collect(input_file, output, "--candidate", "HEAD", expected=1, reason="invalid scope/artifact path")
+        self.assertFalse(output.exists())
+        plan["checks"][0]["artifact"] = "test.log"
+        input_file.write_text(json.dumps(plan))
+        self.collect(input_file, output, "--candidate", "HEAD")
+        self.assertTrue(output.is_file())
+
     def assessment(self, expected=0, reason=None):
         # Plan and reveal are separate; scores bind exact canonical bytes and
         # only contain opaque labels. No model runner or hidden auto-scoring.
