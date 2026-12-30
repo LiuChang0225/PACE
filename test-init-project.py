@@ -19,10 +19,11 @@ class BootstrapTest(unittest.TestCase):
         self.project = self.root / "new"
         self.project.mkdir()
 
-    def run_init(self, path=None, result=0, goal="Review accurate requirements", principle="Preserve original documents"):
+    def run_init(self, path=None, result=0, goal="Review accurate requirements", principle="Preserve original documents", flags=(), skills_only=False):
+        args = [sys.executable, "-B", str(INIT), str(path or self.project)]
+        args += ["--skills-only"] if skills_only else ["--principle", principle, "--goal", goal]
         run = subprocess.run(
-            [sys.executable, "-B", str(INIT), str(path or self.project),
-             "--principle", principle, "--goal", goal],
+            args + list(flags),
             capture_output=True, text=True,
         )
         self.assertEqual(result, run.returncode, run.stdout + run.stderr)
@@ -31,6 +32,89 @@ class BootstrapTest(unittest.TestCase):
     def snapshot(self):
         return {p.name: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns)
                 for p in self.project.iterdir() if p.is_file() and not p.is_symlink()}
+
+    def all_files(self):
+        return {str(p.relative_to(self.project)): (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns)
+                for p in self.project.rglob("*") if p.is_file() and not p.is_symlink()}
+
+    def assert_skills(self, coordination=True):
+        names = {"design-principles", "project-goals", "empirical-research"}
+        if coordination:
+            names.add("pace-coordination")
+        root = self.project / ".agents/skills"
+        self.assertEqual(names, {p.name for p in root.iterdir()})
+        for name in names:
+            expected = {p.name: p.read_bytes() for p in (HERE / "skills" / name).iterdir()}
+            self.assertEqual(expected, {p.name: p.read_bytes() for p in (root / name).iterdir()})
+
+    def test_default_four_and_exact_repeat(self):
+        self.run_init()
+        self.assert_skills()
+        self.assertIn(b"only for explicitly requested coordination", (self.project / "AGENTS.md").read_bytes())
+        before = self.all_files()
+        self.run_init()
+        self.assertEqual(before, self.all_files())
+
+    def test_core_only_and_later_coordination(self):
+        self.run_init(flags=["--core-only"])
+        self.assert_skills(False)
+        self.assertNotIn(b"pace-coordination", (self.project / "AGENTS.md").read_bytes())
+        before = self.all_files()
+        self.run_init(skills_only=True)
+        self.assert_skills()
+        self.assertEqual(before, {name: self.all_files()[name] for name in before})
+        self.run_init(skills_only=True, flags=["--core-only"])
+        self.assert_skills()
+
+    def test_existing_project_skills_only(self):
+        for name in ("AGENTS.md", "PRINCIPLES.md", "GOALS.md", "EVIDENCE.md"):
+            (self.project / name).write_text("my existing " + name)
+        personal = self.project / ".agents/skills/custom"
+        personal.mkdir(parents=True)
+        (personal / "SKILL.md").write_text("my custom skill")
+        before = self.all_files()
+        self.run_init(skills_only=True)
+        self.assertEqual(before, {name: self.all_files()[name] for name in before})
+        after = self.all_files()
+        self.run_init(skills_only=True)
+        self.assertEqual(after, self.all_files())
+        self.assertEqual(5, len(list(personal.parent.iterdir())))
+
+    def test_conflicting_skill_preflight_no_other_writes(self):
+        root = self.project / ".agents/skills/pace-coordination"
+        root.mkdir(parents=True)
+        (root / "SKILL.md").write_text("my own team method")
+        before = self.all_files()
+        self.assertIn("differs", self.run_init(result=1))
+        self.assertEqual(before, self.all_files())
+        self.assertEqual({"pace-coordination"}, {p.name for p in root.parent.iterdir()})
+        # Ignoring coordination explicitly preserves that user skill.
+        self.run_init(flags=["--core-only"])
+        self.assertEqual(before[next(iter(before))], self.all_files()[next(iter(before))])
+
+    def test_partial_skill_folder_refuses_without_overwrite(self):
+        root = self.project / ".agents/skills/pace-coordination"
+        root.mkdir(parents=True)
+        (root / "SKILL.md").write_bytes((HERE / "skills/pace-coordination/SKILL.md").read_bytes())
+        before = self.all_files()
+        self.assertIn("missing", self.run_init(result=1, skills_only=True))
+        self.assertEqual(before, self.all_files())
+        self.assertFalse((root / "worker.md").exists())
+
+    def test_skill_symlink_refuses_no_external_write(self):
+        target = self.root / "outside"
+        target.mkdir()
+        (target / "original").write_text("keep")
+        (self.project / ".agents").symlink_to(target, target_is_directory=True)
+        self.run_init(result=1)
+        self.assertEqual(["original"], [x.name for x in target.iterdir()])
+        self.assertFalse((self.project / "AGENTS.md").exists())
+        (self.project / ".agents").unlink()
+        root = self.project / ".agents/skills"
+        root.mkdir(parents=True)
+        (root / "design-principles").symlink_to(target, target_is_directory=True)
+        self.run_init(result=1, skills_only=True)
+        self.assertEqual(["original"], [x.name for x in target.iterdir()])
 
     def test_new_and_repeat(self):
         self.run_init()

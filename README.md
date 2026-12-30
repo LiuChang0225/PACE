@@ -4,47 +4,62 @@
 
 PACE is a reusable framework for agent-native engineering and cooperation. It is an open-source development toolkit, not a product runtime, project task tracker, or release authority.
 
-## Shared skills
+## Two independent layers
+
+**PACE Core**
 
 - [design-principles](skills/design-principles/SKILL.md) — durable engineering trade-offs.
 - [project-goals](skills/project-goals/SKILL.md) — measurable user outcomes and acceptance.
 - [empirical-research](skills/empirical-research/SKILL.md) — falsifiable questions and evidence-backed decisions.
 
-The three skills follow the portable [Agent Skills specification](https://agentskills.io/specification). Keep the methods in one versioned source and expose exact copies or links through the agent host's skill discovery. For meaningful development, load the relevant skill; routine work stays lightweight.
+**PACE Coordination** — [pace-coordination](skills/pace-coordination/SKILL.md) organizes substantive multi-agent work using the existing backlog, dependencies, owners, independent review and one integration authority. It adapts the Noodle and pstack methods without installing their runtime.
+
+Both layers use the portable [Agent Skills specification](https://agentskills.io/specification). Install them together by default; invoke Coordination only for explicit coordination or existing team work. Core works independently, including on hosts without team delegation. Ordinary single-agent work uses only relevant Core skills and small edits stay direct.
 
 Requires Python 3.8+ and Git 2.24+. The tools use only the Python standard library. Git 2.24 is needed for `rev-parse --end-of-options`; Python 3.8 is needed for assignment expressions in the checker and guard. Hashing does not require Git 2.32 `GIT_CONFIG_GLOBAL`; the documented diff command pins the output with flags that Git 2.24 already accepts.
 
 ### Install the skills
 
-Copy or symlink each skill directory (the folder that contains `SKILL.md`) into the host's discovery path. From a PACE checkout:
+On POSIX/macOS, `init-project.py` installs the selected skills into the project's `.agents/skills/` directory. Cursor discovers that directory, so a project setup needs no second copy step. Use `--core-only` to omit Coordination. For an existing project that should keep its facts and agent instructions unchanged:
 
 ```sh
-# Cursor, this project
-mkdir -p .cursor/skills
-cp -R /path/to/PACE/skills/design-principles .cursor/skills/
-cp -R /path/to/PACE/skills/project-goals .cursor/skills/
-cp -R /path/to/PACE/skills/empirical-research .cursor/skills/
+python3 init-project.py /path/to/existing/project --skills-only
+# Optional: add --core-only to exclude Coordination.
+```
+
+For a user-level install, or a host that does not discover `.agents/skills/`, copy or symlink each complete skill directory. Include `pace-coordination` unless you are installing Core only. From a PACE checkout:
+
+```sh
+# Cursor or another host that discovers .agents/skills, this project
+mkdir -p .agents/skills
+cp -R /path/to/PACE/skills/design-principles .agents/skills/
+cp -R /path/to/PACE/skills/project-goals .agents/skills/
+cp -R /path/to/PACE/skills/empirical-research .agents/skills/
+cp -R /path/to/PACE/skills/pace-coordination .agents/skills/
 
 # Cursor, current user
 mkdir -p ~/.cursor/skills
 cp -R /path/to/PACE/skills/design-principles ~/.cursor/skills/
 cp -R /path/to/PACE/skills/project-goals ~/.cursor/skills/
 cp -R /path/to/PACE/skills/empirical-research ~/.cursor/skills/
+cp -R /path/to/PACE/skills/pace-coordination ~/.cursor/skills/
 
 # Claude Code, this project
 mkdir -p .claude/skills
 cp -R /path/to/PACE/skills/design-principles .claude/skills/
 cp -R /path/to/PACE/skills/project-goals .claude/skills/
 cp -R /path/to/PACE/skills/empirical-research .claude/skills/
+cp -R /path/to/PACE/skills/pace-coordination .claude/skills/
 
 # Claude Code, current user
 mkdir -p ~/.claude/skills
 cp -R /path/to/PACE/skills/design-principles ~/.claude/skills/
 cp -R /path/to/PACE/skills/project-goals ~/.claude/skills/
 cp -R /path/to/PACE/skills/empirical-research ~/.claude/skills/
+cp -R /path/to/PACE/skills/pace-coordination ~/.claude/skills/
 ```
 
-To keep a live link to the checkout instead of a copy, replace `cp -R` with `ln -s`. Cursor also discovers `.agents/skills/` and `~/.agents/skills/`.
+To keep a live link to the checkout instead of a copy, replace `cp -R` with `ln -s`. Copy a skill only when that name is absent or the existing contents already match; preserve any existing user version.
 
 ## Use in a project
 
@@ -69,9 +84,20 @@ python3 init-project.py /path/to/existing/project \
 python3 check-project.py /path/to/existing/project
 ```
 
-The initializer creates missing canonical fact templates and a short absent agent entry. It never overwrites existing files, creates a Git repository, installs skills or contacts a network. Existing agent instructions are preserved; add links manually if necessary. Proposed targets, baselines, guardrails and evidence remain unverified until confirmed. Safe directory initialization currently supports POSIX/macOS; on other platforms create `PRINCIPLES.md`, `GOALS.md`, and `EVIDENCE.md` manually using the same ID and evidence format as this repository.
+One command creates missing fact templates, a short absent agent entry, and the four project-local skills under `.agents/skills/`. No second setup step is needed in a host that discovers this directory. Use `--core-only` to install just the three Core skills. Proposed goals, baselines, guardrails and evidence are not verified by setup.
 
-Pass a real directory path with no symlink components. The initializer refuses to follow links. On macOS, `/tmp` and `/var` are symlinks, so pass the resolved path, for example `$(realpath /tmp/my-project)`. If some fact files already exist with different content, initialization refuses and writes nothing; add any remaining files manually.
+**Existing project:** install the same skill set without changing its facts or agent instructions:
+
+```sh
+python3 init-project.py /path/to/existing/project --skills-only
+# Optional: add --core-only to exclude Coordination.
+```
+
+Setup is offline and idempotent. Same-version files and existing unrelated skills are preserved; a missing or different official file inside an existing same-name skill is a conflict, not an upgrade. Review and resolve it yourself before retrying. Existing AGENTS.md and project facts are never overwritten; add any missing links manually. Core-only does not remove already installed skills. No Git repository, external service, model call or team execution is created by setup. If some fact files already exist with different content, setup refuses and writes nothing; add any remaining files manually.
+
+Pass a real directory path with no symlink components. Setup refuses to follow links. On macOS, `/tmp` and `/var` are symlinks, so pass the resolved path, for example `$(realpath /tmp/my-project)`.
+
+Safe automatic setup currently supports POSIX/macOS. On Windows or hosts using a different supported discovery directory, copy the selected three or four complete skill folders from `skills/` into that directory only when the names are absent or contents match; preserve any existing user version. Create `PRINCIPLES.md`, `GOALS.md`, and `EVIDENCE.md` manually using the same ID and evidence format as this repository. Select the discovered skill by name or explicitly ask the agent to use it; installation itself does not run the workflow.
 
 ### Verify tool behavior
 
